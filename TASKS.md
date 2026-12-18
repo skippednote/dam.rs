@@ -35,7 +35,7 @@ Updated with every slice. The detail is in the sections below; this is the part 
 | **M6** Workflow/proofing, annotations, analytics | **done** — annotations (M6a), proofing (M6b), analytics (M6c) |
 | **Pre-GA** Import G7, SCIM/BYOK/audit G10, DR G11, metering G19, quotas | G19 **done**; G7 **done** (crosswalk, dry run, filesystem source, transfer); G10 **done** (audit chain, user administration, SCIM, BYOK) |
 
-**Next up, in order:** G7, G10, M3d·5, G22c (the public URL space) and G10·3b (per-tenant keys) are all complete, as is C2PA (task 1.9 — verify/preserve/re-sign on ingest and derivation — with the per-tenant signing identities that answer its parked certificate question, wired into the worker per job). What remains, in this order: the **AWS-native items** are now **all landed** (locked sub-order 4 S3 Inventory → 3 S3 Batch → 2 Intelligent-Tiering; 4: mechanism #48 + activation #49, 3: #50, 2: this PR — the noncurrent-version gate answered the reversible way, bucket lifecycle + `noncurrent_version_expiration`, no `version_id` column, see DECISIONS.md 2026-09-30; item 1 was already closed); then a **management surface for `signing_identities`** — the repo and pipeline are wired but no API/CLI installs a tenant's certificate, so mirror `POST /ai/credentials`; then wiring the **per-tenant blob key to asset writes** — the BYOK gap G10·3b left open, where `finalise`/`derive` still `put` under the process key. M4b's model-distribution question stays parked.
+**Next up, in order:** G7, G10, M3d·5, G22c (the public URL space) and G10·3b (per-tenant keys) are all complete, as is C2PA (task 1.9 — verify/preserve/re-sign on ingest and derivation — with the per-tenant signing identities that answer its parked certificate question, wired into the worker per job). What remains, in this order: the **AWS-native items** are now **all landed** (locked sub-order 4 S3 Inventory → 3 S3 Batch → 2 Intelligent-Tiering; 4: mechanism #48 + activation #49, 3: #50, 2: this PR — the noncurrent-version gate answered the reversible way, bucket lifecycle + `noncurrent_version_expiration`, no `version_id` column, see DECISIONS.md 2026-09-30; item 1 was already closed); the **management surface for `signing_identities`** has landed (`crates/dam-api/src/signing.rs`: `GET`/`POST /signing-identities`, `DELETE /signing-identities/active`, mounted in `app.rs`); what remains is wiring the **per-tenant blob key to asset writes** — the BYOK gap G10·3b left open, where `finalise`/`derive` still `put` under the process key. M4b's model-distribution question stays parked.
 M4b (local models) is parked on a distribution decision — see the M4 section.
 
 **`NEEDS-REVIEW.md` is empty.** Every parked question was answered on 2026-08-21 with the recommendation each
@@ -2529,6 +2529,9 @@ API that does not exist yet is a module written twice.
   per tenant schema, but the limits themselves are not yet configurable.
 - [x] **3.5 Video and HLS.** ffmpeg in the subprocess sandbox, loudness normalisation, the 720p H.264
   master proxy §2 specifies.
+  *Library only, not wired:* `transcode_proxy`, `segment_hls` and `measure_loudness` have no caller outside
+  `dam_media`'s own tests. Derive calls only `poster_frame` (`derive.rs`), so no video proxy or HLS is produced and
+  video plays from the original. Ticked for the library; the pipeline stage is not done.
   *Done:* `dam_media::video` — 12 integration cases against real ffmpeg plus 7 unit, whole suite 1.2 s.
   Fixtures are **generated** by `testsrc`/`sine`: a binary video fixture is one nobody can review, and a
   two-second 320×240 clip proves the same properties as a two-minute 4K one.
@@ -2555,6 +2558,8 @@ API that does not exist yet is a module written twice.
   working past 99,999 segments.
 - [x] **3.6 Notifications and Paths (G9).** `paths`, `path_firings`, and delivery that is idempotent
   under retry.
+  *Library only, not wired:* nothing outside `crates/dam-db/tests/paths.rs` calls `dam_db::paths`. There is no
+  sweep job, route or UI, so no notification fires. Ticked for the library; the feature is not done.
   *Done:* `dam_db::paths` — 13 cases + 8 unit.
   *The digest key **is** the deduplication,* since `path_firings_dedupe_idx` is `UNIQUE (path_id, digest_key)`.
   A daily "expiring in 30 days" sweep sees the same asset thirty times: keyed on the **deadline** it warns
@@ -2580,7 +2585,9 @@ API that does not exist yet is a module written twice.
   the ledger alone suffices.
 - [x] **3.7 Saved searches (G15).** Stored query IR, re-evaluated against current access rather than the
   access at save time.
-  *Done:* `dam_db::saved_searches` — 14 cases. **M3's backend is complete.**
+  *Partly wired:* portals and the dashboard read saved searches (`load`, `plan`, `visible_to_on`), but `save`,
+  `mark_used`, `smart_collections` and `delete` have no caller, so no route creates or removes one.
+  *Done:* `dam_db::saved_searches` — 14 cases. **M3's backend is complete** as a library.
   *The named property decides whether sharing is safe at all.* Store the results, or store the query with its
   access filter baked in, and a search saved by an administrator becomes a permanent leak wearing the shape of a
   bookmark. Only the *user's* query is stored; the predicate is compiled fresh for whoever opens it, and

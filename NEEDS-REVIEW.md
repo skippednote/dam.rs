@@ -23,8 +23,5 @@ These are not open questions; they are recorded scope, so nobody has to rediscov
   ignoring it. Nothing can create one yet — there is no group-administration surface — so live evaluation is
   built alongside that surface rather than now, for a path nothing can reach. Ignoring a rule would silently
   grant *less* access than an administrator configured, which is why the refusal is loud.
-- **C2PA (task 1.9)** is unblocked and unbuilt: one signing identity per deployment, test certificates refused
-  outside development, and a failed inbound manifest accepted, recorded and not re-signed. The mechanism, the
-  crate and the schema were already settled.
 - **An administrator's disclosure path for private comments** does not exist. The strict rule holds until a
   deliberate, audited path is built — not by widening a role that already exists.

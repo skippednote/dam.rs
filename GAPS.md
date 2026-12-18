@@ -7,8 +7,26 @@ current design gets actively wrong rather than merely omits.
 Where a gap contradicts a design already committed in ARCHITECTURE.md, that is
 called out explicitly — those are corrections, not additions.
 
-> **Status: all 24 addressed.** This document is retained for the findings and the
-> reasoning behind them; ARCHITECTURE.md is the design of record. Resolution map:
+> **Status: all 24 have a design or a schema; not all 24 are built.** This document is retained for the
+> findings and the reasoning behind them; ARCHITECTURE.md is the design of record. "Addressed" below means a
+> migration or design section exists, which is not the same as a feature a user can reach. Checked against the
+> code on 2026-12-18, these are schema-only or library-only:
+>
+> - **G3** `consent_records`, `dpia_records` and `asset_faces` have no code reading or writing them. Only the
+>   seeded, DPIA-gated `face_identify` flag and a consent trigger on `people` exist; there is no face feature.
+> - **G8** the judgement store and `damctl eval` are live; `search_queries` (the query log) has no code.
+> - **G9** `dam_db::paths` is a library with tests only. No job, route or UI calls it, so nothing notifies.
+> - **G10** SCIM, keys, audit and BYOK for backups are live; `support_access` has no code.
+> - **G14** `retention_policies` and `erasure_requests` have no code. Soft delete exists only as a bulk operation;
+>   there is no per-asset delete, undelete or purge job.
+> - **G15** `saved_searches` can be loaded by portals and the dashboard, but nothing creates or deletes one
+>   (`save`, `mark_used`, `smart_collections` and `delete` have no caller).
+> - **G16** the embedding tables (`asset_text_embeddings`, `term_embeddings`, `asset_image_embeddings`) have no code;
+>   nothing generates embeddings (M4b is parked).
+> - **G22** no code creates event partitions. There is `events_2026_01` and a DEFAULT partition (`tenant/0021`), so
+>   every event since February lands in `events_default` and retention by `DROP PARTITION` is not possible.
+>
+> Resolution map:
 >
 > | Gap | Addressed by |
 > |---|---|
@@ -33,7 +51,7 @@ called out explicitly — those are corrections, not additions.
 > | G19 metering | `tenant_quotas`/`tenant_spend` in `global/0002` |
 > | G20 AI budget caps | same, `ai_spend_cents_month` quota key |
 > | G21 large files | §18.3 |
-> | G22 partition rollover | §19, monitor + 12-month pre-creation |
+> | G22 partition rollover | §19 design (not built); `tenant/0021` DEFAULT partition catches the overflow |
 > | G23 webhook ordering | §19, dispatcher contract stated |
 > | G24 sandbox tenants | `tenants.is_sandbox` / `sandbox_of` in `global/0002` |
 >
