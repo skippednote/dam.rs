@@ -485,3 +485,41 @@ async fn the_openai_client_maps_statuses_the_same_way() {
         assert!(expected(&error), "{status} mapped to {error:?}");
     }
 }
+
+#[tokio::test]
+async fn an_answer_cut_off_at_the_limit_says_so_rather_than_unreadable() {
+    // What Haiku 5.5 did to one description in twenty-five: thinking spent the limit, and the JSON stopped at the
+    // 29th character. Reported as unreadable it sent somebody looking for a wire-format change; the fix is a
+    // larger limit, and the error has to say that.
+    let mut answer = anthropic_answer(r#"{"tags":["do"#, "claude-haiku-5-5", (10, 512, 0, 0));
+    answer["stop_reason"] = json!("max_tokens");
+    let model = AnthropicModel::new(
+        Arc::new(Recorded::always(200, answer)),
+        key(),
+        None,
+        "claude-haiku-5-5",
+    );
+    let error = model.ask(&taxonomy_ask()).await.expect_err("truncated");
+    assert!(matches!(error, ModelError::Truncated(512)), "{error:?}");
+    assert!(
+        !error.is_transient(),
+        "the same limit stops in the same place"
+    );
+
+    // And OpenAI's spelling of the same stop.
+    let truncated = Arc::new(Recorded::always(
+        200,
+        json!({
+            "model": "gpt-x",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "{\"tags\":[\"do"},
+                "finish_reason": "length",
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 512},
+        }),
+    ));
+    let model = OpenAiCompatibleModel::new(truncated, key(), KIMI, "gpt-x");
+    let error = model.ask(&taxonomy_ask()).await.expect_err("truncated");
+    assert!(matches!(error, ModelError::Truncated(512)), "{error:?}");
+}

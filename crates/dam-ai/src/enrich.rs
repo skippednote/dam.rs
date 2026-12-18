@@ -218,7 +218,12 @@ pub fn ask_for(brief: &Brief, image: Part, filename: &str) -> Ask {
         schema: Some(Brief::schema()),
         // §8.3's rule, and the reason it is not configurable per call here: alt text is an accessibility
         // artefact and the cheap setting shows. Bulk classification that wants `Low` is a different pipeline.
-        max_tokens: 1024,
+        //
+        // 4096 rather than the 1024 this was: the limit covers thinking as well as the answer, and at high effort
+        // a thinking model can spend most of 1024 before writing any JSON — Haiku 5.5 truncated about one
+        // description in twenty-five that way. The answer itself is a few hundred tokens, and billing is for
+        // tokens produced, so the headroom costs nothing unless it is used.
+        max_tokens: 4096,
         effort: Effort::High,
     }
 }

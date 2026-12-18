@@ -166,6 +166,11 @@ impl Model for AnthropicModel {
                 .map(str::to_owned);
             return Err(ModelError::Declined(why));
         }
+        // Also before the content: a truncated answer still has a content array, and the JSON in it fails to parse
+        // with an error that reads like a wire-format problem rather than a limit.
+        if body.get("stop_reason").and_then(|v| v.as_str()) == Some("max_tokens") {
+            return Err(ModelError::Truncated(ask.max_tokens));
+        }
 
         let blocks = body
             .get("content")
