@@ -26,9 +26,11 @@ secrets.env
 # branch while `git add -A` ran on this one. State is worse than the providers: it holds whatever the
 # resources contain, which is why `terraform/nightly-ci` deliberately creates no access key.
 .terraform/
-.terraform.lock.hcl
+# `.terraform.lock.hcl` is committed on purpose: it pins the provider hashes so every apply uses the same build.
 *.tfstate
 *.tfstate.*
 *.tfvars
 !*.tfvars.example
+# Backend settings name an account's bucket; the committed form is backend.hcl.example.
+backend.hcl
 crash.log

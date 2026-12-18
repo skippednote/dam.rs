@@ -45,3 +45,10 @@ variable "image_tag" {
   type    = string
   default = "latest"
 }
+
+# On by default. To tear the stack down: set this false, apply, then destroy; the final snapshot
+# `<name_prefix>-pg-final` is taken either way and must be deleted by hand before the next destroy can reuse its name.
+variable "db_deletion_protection" {
+  type    = bool
+  default = true
+}

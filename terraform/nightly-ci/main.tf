@@ -5,12 +5,18 @@
 # up as `s3:*` on a bucket, which is the same permission with a longer spelling.
 
 terraform {
-  required_version = ">= 1.6"
+  required_version = ">= 1.10"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
       version = "~> 6.0"
     }
+  }
+
+  # Partial backend, same bucket as aws-dev under its own key. See terraform/README.md.
+  backend "s3" {
+    encrypt      = true
+    use_lockfile = true
   }
 }
 
