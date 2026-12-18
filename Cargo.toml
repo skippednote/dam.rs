@@ -223,7 +223,20 @@ testcontainers-modules = { version = "0.15", features = ["postgres"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# `unwind` (the default, stated so nobody "restores" `abort`): a panic in one job or one request fails that job or
+# request instead of killing the process and everything else it was running.
+#
+# Under `abort` a panic anywhere ends the process. In the worker that is every job in flight on it, each of which
+# then waits out a full lease before another worker retries it; the worker loop's per-job panic isolation (a
+# panic surfacing as a `JoinError` on that job's task) only exists in builds that unwind. In `damd` a panic in one
+# handler takes down every in-flight request on the instance; unwinding ends that request's connection task and
+# the process keeps serving.
+#
+# The cost: release binaries are somewhat larger (unwind tables and landing pads), and a panic becomes something
+# that can be missed. One in a task nobody awaits is logged and otherwise lost, where `abort` made it impossible
+# to ignore. A request that panics has its connection dropped rather than answered with a 500, because the router
+# has no `CatchPanicLayer`. `panic` cannot be set per package in a workspace profile, so this covers every binary.
+panic = "unwind"
 
 # `line-tables-only` rather than full debug info. Measured: the target directory reached **125 GB** and
 # filled a 460 GB disk, which broke a build mid-run. Full debug info for every dependency in every test
