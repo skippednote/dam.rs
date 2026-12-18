@@ -24,7 +24,7 @@
 # ─── builder ────────────────────────────────────────────────────────────────
 # Pinned to the toolchain in .mise.toml. A different rustc is a different set of lints and, for edition 2024,
 # potentially a different set of accepted programs.
-FROM rust:1.94.0-bookworm AS builder
+FROM rust:1.98.1-bookworm AS builder
 
 WORKDIR /src
 

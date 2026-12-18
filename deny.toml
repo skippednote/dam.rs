@@ -46,6 +46,29 @@ ignore = [
     # endpoint, this exception stops being defensible and has to be revisited before that
     # ships. Reviewed 2026-08-24.
     { id = "RUSTSEC-2023-0071", reason = "rsa via c2pa; verification is public-key and signing is off the request path" },
+
+    # Five advisories that `cargo update` could not clear, because no fixed release exists
+    # inside the ranges our dependencies allow. Reviewed 2026-12-19; re-check each when the
+    # parent crate moves.
+    #
+    # RUSTSEC-2026-0440: `astral-tokio-tar` is unmaintained. Reached only through
+    # testcontainers, so it is in the test graph and never in a shipped binary.
+    { id = "RUSTSEC-2026-0440", reason = "test-only, via testcontainers" },
+    # RUSTSEC-2026-0543: `chrono` is unmaintained. Used directly and through c2pa and sqlx;
+    # nothing has replaced it across the ecosystem yet, and swapping it out is a rewrite of
+    # every timestamp in the codebase for no security gain today.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no replacement the dependency graph agrees on" },
+    # RUSTSEC-2026-0441: `pin-utils` is unmaintained. A handful of pinning macros, no I/O,
+    # reached through aws-smithy-http.
+    { id = "RUSTSEC-2026-0441", reason = "macro-only, via aws-smithy-http" },
+    # RUSTSEC-2026-0387: timing variability in `crypto-bigint` 0.5. Reached through
+    # aws-sigv4's SigV4a (ECDSA) signer, which only multi-region access points use; dam signs
+    # with plain SigV4 (HMAC). Revisit if the store ever targets a multi-region access point.
+    { id = "RUSTSEC-2026-0387", reason = "SigV4a path only; dam uses SigV4" },
+    # RUSTSEC-2026-0620: arithmetic bug in `curve25519-dalek`'s AVX-512 backend. Reached
+    # through c2pa's Ed25519 support. That backend is opt-in and not selected by our build;
+    # the fix is in a dalek release c2pa 0.90 cannot take, so this goes when c2pa moves.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not selected; clears with a c2pa upgrade" },
 ]
 
 [licenses]
