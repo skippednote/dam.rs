@@ -225,9 +225,9 @@ each other.
   referenced schema-qualified (`extensions.vector(768)`).
 - **`t_<slug>`** — one schema per tenant. Assets, metadata, taxonomies,
   collections, placements, embeddings, tags, events.
-- **`tenant_template`** — an empty tenant schema kept migrated to head. Exists
-  solely so `cargo sqlx prepare` has a stable target to verify queries against
-  (see §5.5).
+- **`tenant_template`** — an empty tenant schema kept migrated to head. Kept
+  so that `cargo sqlx prepare` would have a stable target if compile-time checking is adopted (see §5.5, which
+  is not in use today).
 
 `tenants.schema_name` is derived from a slug validated against
 `^[a-z][a-z0-9_]{1,38}$` and always emitted through `quote_ident`. It is never
@@ -292,18 +292,24 @@ prefix delete job. Per-tenant export is `pg_dump --schema=t_acme` plus an S3
 prefix sync — which is a real operational advantage of D2 over a `tenant_id`
 column.
 
-### 5.5 sqlx compile-time verification
+### 5.5 sqlx query checking
 
-`sqlx::query!` verifies against a live database using the connection's
-`search_path`. Point `DATABASE_URL` at the template schema so macros resolve:
+**Not compile-time checked today.** The intent was `sqlx::query!` macros verified against a live database, with
+`DATABASE_URL` pointed at `tenant_template` (below) and `.sqlx/` offline data committed. That is not what the code
+does: there are no `query!` macros, about 540 queries in `src/` are runtime strings (`sqlx::query(...)`,
+`query_as`, `query_scalar`, and `QueryBuilder` for dynamic SQL), and there is no `.sqlx/` directory. A column rename
+or a typo in SQL compiles and fails when the statement runs, and the Docker-backed test suites are the only net.
+`DATABASE_URL` and `SQLX_OFFLINE` in `.mise.toml` are left over from the intent and do nothing for a build.
+
+If compile-time checking is wanted, the path is the one this section originally described:
 
 ```
 DATABASE_URL=postgres://…/damrs?options=-c%20search_path%3Dtenant_template,extensions,public
 ```
 
-`.sqlx/` offline data is committed so CI does not need a database. Queries
-against `dam_global` are schema-qualified explicitly (`dam_global.tenants`) so
-they resolve under the same `search_path`.
+`tenant_template` is kept migrated to head for that purpose, and queries against `dam_global` would be
+schema-qualified (`dam_global.tenants`) so they resolve under the same `search_path`. Converting the existing
+queries, and committing `.sqlx/` so CI needs no database, is unbuilt work.
 
 ### 5.6 Known limits of D2
 
@@ -1078,12 +1084,13 @@ window, since Tantivy permits one writer per index. Index size, segment merge
 policy, and cold-open latency need measuring at M2 — they are currently unknowns
 sitting on both the RTO (§17) and the p99 search latency.
 
-**Event partition rollover (G22).** `0001_core.sql` deliberately has no DEFAULT
-partition, so a missed monthly rollover means **every event insert fails** — an
-availability incident, not a cosmetic gap. `damctl` pre-creates twelve months
-ahead, and a monitor alerts when fewer than three future partitions exist. The
-no-DEFAULT choice stands: silently absorbing audit rows into a catch-all is worse
-than failing loudly.
+**Event partition rollover (G22).** The design was no DEFAULT partition, so a missed
+monthly rollover would make **every event insert fail**, with `damctl` pre-creating twelve months
+ahead and a monitor alerting when fewer than three future partitions exist. **None of that
+is built, and the no-DEFAULT choice was reversed:** `0001_core.sql` creates only `events_2026_01`,
+`tenant/0021` added a DEFAULT partition so inserts stop failing, and no code creates later
+partitions, so every event since February 2026 lands in `events_default`. Partitioning is currently
+inert, and retention by `DROP PARTITION` is not possible until rollover exists.
 
 **Webhook per-asset ordering (G23).** The index exists; the dispatcher contract is:
 claim the oldest pending delivery per `(subscription_id, asset_id)` with
