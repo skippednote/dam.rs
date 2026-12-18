@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars (gitignored). Required:
+route53_zone_name  = "example.com"
+app_image          = "111122223333.dkr.ecr.ap-south-1.amazonaws.com/damrs:abc1234"
+ecr_repository_arn = "arn:aws:ecr:ap-south-1:111122223333:repository/damrs"
+
+# Common overrides (defaults in variables.tf):
+# subdomain            = "damrs"
+# allowed_origins      = ["https://app.example.com"]
+# existing_bucket_name = "damrs-dev-objects-xxxxxxxx"   # reuse; also set existing_kms_key_arn
+# existing_kms_key_arn = "arn:aws:kms:ap-south-1:111122223333:key/..."
+# nat_gateway_per_az   = true
