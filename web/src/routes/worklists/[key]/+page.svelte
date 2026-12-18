@@ -30,6 +30,23 @@
 	let error = $state('');
 
 	const key = $derived(page.params.key ?? '');
+	/** Whether a next page is in flight. The grid asks again on every scroll past the end. */
+	let extending = false;
+
+	/** Appends the next page when the grid scrolls past the loaded ones (see `AssetGrid`'s `onneed`). */
+	async function more() {
+		if (extending || items.length >= total) return;
+		extending = true;
+		try {
+			const next = await worklistPage(key, items.length);
+			items = [...items, ...next.items];
+			total = next.total;
+		} catch {
+			// The rows stay blank and the next scroll asks again.
+		} finally {
+			extending = false;
+		}
+	}
 
 	onMount(async () => {
 		try {
@@ -72,6 +89,14 @@
 			{total}
 			{total === 1 ? 'asset' : 'assets'} · longest waiting first
 		</p>
-		<AssetGrid {items} {total} columns={4} height={640} rowHeight={224} thumbnail={deliveryUrl} />
+		<AssetGrid
+			{items}
+			{total}
+			columns={4}
+			height={640}
+			rowHeight={224}
+			thumbnail={deliveryUrl}
+			onneed={more}
+		/>
 	{/if}
 </div>

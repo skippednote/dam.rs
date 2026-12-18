@@ -101,6 +101,15 @@
 
 	/** Discards a stale response, so a fast second search cannot be overwritten by a slow first one. */
 	let generation = 0;
+	/**
+	 * The query and order `result` was fetched for.
+	 *
+	 * Not read from `query` when the next page is fetched: that is the search box, which holds whatever has been
+	 * typed since, and a page appended under a different query would splice two result sets into one grid.
+	 */
+	let loaded = { q: '', order: 'newest' as SortOrder };
+	/** Whether a next page is in flight. The grid asks again on every scroll past the end. */
+	let extending = false;
 	/** The same protection for the inspector: a slow asset read must not reopen a cleared selection. */
 	let detailGeneration = 0;
 
@@ -134,6 +143,7 @@
 			ranked = assets.ranked ?? searching;
 			if (mine !== generation) return;
 			correction = null;
+			loaded = { q: trimmed, order };
 			result = assets;
 			facets = counted;
 			if (defined.length > 0) fields = defined;
@@ -154,6 +164,31 @@
 			}
 		} finally {
 			if (mine === generation) loading = false;
+		}
+	}
+
+	/**
+	 * Appends the next page, when the grid has scrolled past the loaded ones.
+	 *
+	 * A failure is left quiet: the rows stay blank and the next scroll asks again, which is the retry a person
+	 * would reach for anyway. The page-level error is for the first page, where an empty grid needs explaining.
+	 */
+	async function more() {
+		if (extending || !result) return;
+		const from = result.offset + result.items.length;
+		if (from >= result.total) return;
+		const mine = generation;
+		extending = true;
+		try {
+			const next = loaded.q
+				? await searchAssets({ q: loaded.q, offset: from, limit: PAGE })
+				: await listAssets({ offset: from, limit: PAGE, order: loaded.order });
+			if (mine !== generation || !result) return;
+			result = { ...result, items: [...result.items, ...next.items], total: next.total };
+		} catch {
+			// See above: the next scroll retries.
+		} finally {
+			extending = false;
 		}
 	}
 
@@ -645,6 +680,7 @@
 						void open(asset.id).then(() => (lightbox = true));
 					}}
 					onfavourite={favourite}
+					onneed={more}
 				/>
 				<BulkBar
 					assetIds={selection}

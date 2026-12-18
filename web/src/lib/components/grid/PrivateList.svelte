@@ -89,6 +89,32 @@
 		}
 	}
 
+	/** Whether a next page is in flight. The grid asks again on every scroll past the end. */
+	let extending = false;
+
+	/**
+	 * Appends the next page when the grid scrolls past the loaded ones (see `AssetGrid`'s `onneed`).
+	 *
+	 * The offset is `items.length` rather than a counter: a removal drops a row here and on the server alike, so
+	 * the two stay in step without either remembering what the other did.
+	 */
+	async function more() {
+		if (extending || items.length >= total) return;
+		extending = true;
+		try {
+			const page =
+				kind === 'favourites'
+					? await listFavourites(50, items.length)
+					: await listWatches(50, items.length);
+			items = [...items, ...page.items];
+			total = page.total;
+		} catch {
+			// The rows stay blank and the next scroll asks again.
+		} finally {
+			extending = false;
+		}
+	}
+
 	onMount(load);
 </script>
 
@@ -132,6 +158,7 @@
 			rowHeight={224}
 			thumbnail={deliveryUrl}
 			onfavourite={remove}
+			onneed={more}
 		/>
 	{/if}
 </div>

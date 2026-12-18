@@ -269,3 +269,49 @@ describe('an empty grid', () => {
 			.toBeInTheDocument();
 	});
 });
+
+describe('asking for the items it has not been given', () => {
+	// The grid draws rows for `total`, not for `items`. The browse page loaded its first 60 of 4,980 and never
+	// asked again: fifteen rows of tiles, then a long scroll of empty ones. The grid knows what is on screen,
+	// so it has to be the one that says more is needed.
+	async function paged(items: AssetSummary[], total: number) {
+		let needed = 0;
+		const screen = await render(AssetGrid, {
+			items,
+			total,
+			offset: 0,
+			columns: 4,
+			height: 400,
+			rowHeight: 120,
+			onneed: () => {
+				needed += 1;
+			}
+		});
+		return { screen, needed: () => needed };
+	}
+
+	it('asks once the rows it draws run past the loaded items', async () => {
+		const { screen, needed } = await paged(assets(60), 4_980);
+		expect(needed(), 'the first screen is loaded, so nothing is needed yet').toBe(0);
+		const viewport = screen.container.querySelector('[role="grid"]') as HTMLElement;
+		// The one rule of the stylesheet this needs. Tests run without Tailwind, so `overflow-auto` is an inert
+		// class name here and the viewport cannot scroll without it.
+		viewport.style.overflow = 'auto';
+		viewport.scrollTop = 20 * 120;
+		// Polled: the virtualiser reads the scroll position on its own schedule, not on this tick.
+		await expect.poll(needed).toBeGreaterThan(0);
+	});
+
+	it('does not ask when everything is already loaded', async () => {
+		const { screen, needed } = await paged(assets(60), 60);
+		const viewport = screen.container.querySelector('[role="grid"]') as HTMLElement;
+		viewport.style.overflow = 'auto';
+		viewport.scrollTop = viewport.scrollHeight;
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(
+			viewport.scrollTop,
+			'the scroll must have happened for this to mean anything'
+		).toBeGreaterThan(0);
+		expect(needed()).toBe(0);
+	});
+});

@@ -33,6 +33,7 @@
 		onactivate,
 		onselect,
 		onfavourite,
+		onneed,
 		thumbnail: thumbnailProp
 	}: {
 		items: AssetSummary[];
@@ -60,6 +61,18 @@
 		 * page is what announces the outcome.
 		 */
 		onfavourite?: (asset: AssetSummary) => void;
+		/**
+		 * A request for more items: a row the viewport is drawing reaches past the last one loaded.
+		 *
+		 * The grid sizes itself to `total`, not to `items`, so it draws rows for assets nobody has fetched. Without
+		 * this it drew them empty: a page that loaded its first 60 of 4,980 showed fifteen rows of tiles and then
+		 * a long scroll of blank ones, and nothing ever asked for the rest. The grid knows what is on screen and
+		 * the page knows how to fetch, so the grid reports and the page loads.
+		 *
+		 * Called again on every scroll that stays past the end, so a page must ignore a call while its own
+		 * request is in flight.
+		 */
+		onneed?: () => void;
 		/**
 		 * Resolves a thumbnail URL the server may have sent root-relative.
 		 *
@@ -100,6 +113,15 @@
 	);
 
 	const virtualRows = $derived($virtualizer ? $virtualizer.getVirtualItems() : []);
+
+	$effect(() => {
+		const last = virtualRows.at(-1);
+		if (!onneed || !last) return;
+		// The last cell of the last drawn row, as an index into `items`. Overscan is part of the drawn range, so
+		// the request goes out a couple of rows before the blank ones would scroll into view.
+		const lastCell = (last.index + 1) * columns - 1 - offset;
+		if (lastCell >= items.length && offset + items.length < total) onneed();
+	});
 
 	function cellIndex(row: number, column: number): number {
 		return row * columns + column - offset;
