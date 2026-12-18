@@ -1073,8 +1073,10 @@ derive.
 **Tantivy at 1k tenants.** One index per tenant is right for isolation but 1,000
 simultaneously-open indexes is not viable: each carries file handles and
 segment-reader heap. An LRU pool (`moka`) keeps the active working set open and
-opens cold tenants on demand; writers are created lazily and dropped after an idle
-window, since Tantivy permits one writer per index. Index size, segment merge
+opens cold tenants on demand. Tantivy permits one writer per index *across
+processes*, so a worker takes a writer for one commit and releases it, waiting
+briefly when another worker holds the lock; a cached writer would lock every other
+worker out of that tenant's index for its whole lifetime. Index size, segment merge
 policy, and cold-open latency need measuring at M2 — they are currently unknowns
 sitting on both the RTO (§17) and the p99 search latency.
 

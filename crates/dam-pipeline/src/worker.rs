@@ -76,6 +76,12 @@ pub const IDLE_SLEEP: Duration = Duration::from_millis(500);
 /// crashed worker's job stays stuck.
 pub const LEASE: Duration = Duration::from_secs(120);
 
+/// How long an index job waits for another worker to release a tenant's index lock.
+///
+/// Each worker holds it for one add and one commit, so this is generous; past it, the job fails as transient and
+/// the queue's backoff takes over.
+pub const INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
+
 /// How often to look for tenants with no metering chain.
 ///
 /// Five minutes, which bounds how long a newly provisioned tenant goes unmetered. Not shorter: the query is
@@ -1305,12 +1311,14 @@ async fn index_one(
     let _ = tenant_id;
 
     let schema = dam_search::IndexSchema::new(defs);
-    let writer = context
+    // A writer for this one commit, dropped when the function returns, rather than the pool's cached one: the
+    // cached writer holds Tantivy's per-index lock for the life of the process, which locks every other worker
+    // out of this tenant's index. See `IndexPool::writer_for_one_commit`.
+    let mut guard = context
         .indexes
-        .writer(slug, &schema)
+        .writer_for_one_commit(slug, &schema, INDEX_LOCK_WAIT)
         .await
         .map_err(|e| Error::Transient(format!("opening the index writer: {e}")))?;
-    let mut guard = writer.lock().await;
 
     // Deleted by term first, so a re-index replaces rather than duplicates: Tantivy has no update, and adding
     // a document whose id is already present leaves two. The return is an opstamp, not a count of what
