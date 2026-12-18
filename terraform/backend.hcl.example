@@ -1,0 +1,7 @@
+# Copy to backend.hcl (gitignored) and pass it at init:
+#   terraform init -backend-config=backend.hcl
+# `key` differs per stack so the stacks never share a state file.
+bucket = "YOUR-TFSTATE-BUCKET" # versioned, private, SSE enabled; created once by hand, not by these stacks
+region = "ap-south-1"
+key    = "dam.rs/aws-dev/terraform.tfstate" # nightly-ci: dam.rs/nightly-ci/terraform.tfstate
+# profile = "axelerant"

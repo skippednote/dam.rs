@@ -1,8 +1,20 @@
 terraform {
-  required_version = ">= 1.6"
+  # 1.10 is the first release with S3-native state locking (`use_lockfile`), which is what lets the backend
+  # below run without a DynamoDB table.
+  required_version = ">= 1.10"
   required_providers {
-    aws    = { source = "hashicorp/aws", version = "~> 5.60" }
+    aws    = { source = "hashicorp/aws", version = "~> 6.0" }
     random = { source = "hashicorp/random", version = "~> 3.6" }
+  }
+
+  # Partial configuration: the bucket, key and region are deliberately not committed, because they name one
+  # operator's account. Supply them at init time (see terraform/README.md):
+  #   terraform init -backend-config=backend.hcl
+  # `use_lockfile` writes a `<key>.tflock` object next to the state with a conditional put, so two applies
+  # cannot interleave. The bucket must have versioning on so a bad apply can be rolled back.
+  backend "s3" {
+    encrypt      = true
+    use_lockfile = true
   }
 }
 
@@ -343,22 +355,25 @@ resource "aws_db_subnet_group" "main" {
 }
 
 resource "aws_db_instance" "main" {
-  identifier                 = "${var.name_prefix}-pg"
-  engine                     = "postgres"
-  engine_version             = var.db_engine_version
-  instance_class             = var.db_instance_class
-  allocated_storage          = var.db_allocated_storage
-  storage_type               = "gp3"
-  storage_encrypted          = true # default aws/rds key; the CMK is for S3/BYOK validation
-  db_name                    = "damrs"
-  username                   = "damrs"
-  password                   = random_password.db.result
-  db_subnet_group_name       = aws_db_subnet_group.main.name
-  vpc_security_group_ids     = [aws_security_group.db.id]
-  publicly_accessible        = false
-  multi_az                   = false
-  skip_final_snapshot        = true
-  deletion_protection        = false
+  identifier             = "${var.name_prefix}-pg"
+  engine                 = "postgres"
+  engine_version         = var.db_engine_version
+  instance_class         = var.db_instance_class
+  allocated_storage      = var.db_allocated_storage
+  storage_type           = "gp3"
+  storage_encrypted      = true # default aws/rds key; the CMK is for S3/BYOK validation
+  db_name                = "damrs"
+  username               = "damrs"
+  password               = random_password.db.result
+  db_subnet_group_name   = aws_db_subnet_group.main.name
+  vpc_security_group_ids = [aws_security_group.db.id]
+  publicly_accessible    = false
+  multi_az               = false
+  # A dev database still holds real imports. Deletion protection makes `terraform destroy` fail loudly until
+  # it is switched off on purpose, and the final snapshot is what is left if it is then destroyed anyway.
+  deletion_protection        = var.db_deletion_protection
+  skip_final_snapshot        = false
+  final_snapshot_identifier  = "${var.name_prefix}-pg-final"
   auto_minor_version_upgrade = true
   apply_immediately          = true
   tags                       = { Name = "${var.name_prefix}-pg" }
