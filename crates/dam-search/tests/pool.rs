@@ -381,3 +381,37 @@ async fn a_lock_held_past_the_wait_is_an_error() {
         "a lock still held after the wait must be an error"
     );
 }
+
+#[tokio::test]
+async fn one_commit_writers_let_their_merges_finish() {
+    // A writer for one commit commits a segment and may start a merge in the background; dropping it kills
+    // the merge. Found on a live import: 449 segments for 4,980 assets, one per index job, each new writer
+    // opening all of them and holding the lock a little longer. `release` waits for the merge, so the count
+    // stays where the merge policy puts it rather than growing with every job.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = index_schema();
+    let tenant = TenantSlug::new("merges").expect("slug");
+    let pool =
+        IndexPool::new(PoolConfig::new(dir.path()).with_writer_memory_bytes(15 * 1024 * 1024));
+    let jobs = 60;
+
+    for job in 0..jobs {
+        let mut writer = pool
+            .writer_for_one_commit(&tenant, &schema, std::time::Duration::from_secs(5))
+            .await
+            .expect("writer");
+        add_one(&mut writer, &schema, &format!("asset-{job}"));
+        IndexPool::release(writer).expect("release");
+    }
+
+    let open = pool.get(&tenant, &schema).await.expect("open");
+    let segments = open
+        .index()
+        .searchable_segment_ids()
+        .expect("segments")
+        .len();
+    assert!(
+        segments < jobs / 4,
+        "{jobs} one-commit jobs left {segments} segments; merges are being abandoned"
+    );
+}

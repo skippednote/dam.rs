@@ -273,6 +273,21 @@ impl IndexPool {
         }
     }
 
+    /// Gives back a writer from [`Self::writer_for_one_commit`], after the merges its commit started.
+    ///
+    /// Not a plain `drop`, because dropping a Tantivy writer kills its merge threads. A commit adds a segment
+    /// and may start a merge in the background; a writer that lived for one commit and was then dropped never
+    /// let one finish, so every index job left one more segment behind. Found the same day as the lock: 409
+    /// segments for 4,980 assets, each new writer opening all of them, holding the lock longer, and pushing
+    /// other workers past their wait. Waiting here keeps the count bounded by the merge policy, at the cost of
+    /// holding the lock for the merge a commit triggered — the same work the cached writer did in the background.
+    ///
+    /// # Errors
+    /// [`Error::Tantivy`] when a merge thread failed or panicked.
+    pub fn release(writer: IndexWriter) -> Result<()> {
+        writer.wait_merging_threads().map_err(Error::from)
+    }
+
     /// Drops a tenant's cached index and writer.
     ///
     /// For a tenant that has just been deprovisioned, and for a schema change that needs a fresh open.

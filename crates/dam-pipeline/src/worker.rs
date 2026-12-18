@@ -1342,6 +1342,9 @@ async fn index_one(
     guard
         .commit()
         .map_err(|e| Error::Transient(format!("committing the index: {e}")))?;
+    // Not dropped: a dropped writer abandons the merge its commit started, and segments pile up.
+    dam_search::IndexPool::release(guard)
+        .map_err(|e| Error::Transient(format!("finishing the index merge: {e}")))?;
 
     tracing::info!(%asset_id, "indexed");
     Ok(())

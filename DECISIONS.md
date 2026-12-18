@@ -2695,8 +2695,11 @@ index a tenant held that tenant's lock until it exited. Every other worker's ind
 was retried five times, and died: 811 dead jobs from a 4,980-asset import, each one an asset missing from search.
 A single worker never shows it, which is why it survived until a backlog made a second worker worth starting.
 
-**The worker now takes a writer per commit** (`IndexPool::writer_for_one_commit`) and drops it when the job ends,
-so the lock is held for one add and one commit. A busy lock is waited on for up to ten seconds rather than failed,
+**The worker now takes a writer per commit** (`IndexPool::writer_for_one_commit`) and gives it back when the job
+ends, so the lock is held for one add and one commit. It is given back through `IndexPool::release`, which waits
+for the merge the commit started, not dropped: dropping a Tantivy writer kills its merge threads, and the first
+version of this change, which dropped it, left one segment per index job — 449 for the same import, each new
+writer opening all of them and holding the lock longer, until jobs began waiting past their limit again. A busy lock is waited on for up to ten seconds rather than failed,
 because a lock held that briefly is contention, not a fault, and a transient failure would put the job into
 exponential backoff for something that clears in milliseconds. Past the wait the job fails as transient and the
 queue's backoff takes over.
