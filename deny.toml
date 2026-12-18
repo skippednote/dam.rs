@@ -87,9 +87,6 @@ wildcards = "deny"
 # actually want to forbid.
 allow-wildcard-paths = true
 
-# libvips, pdfium, ort and whisper-rs are declared in the workspace but not yet
-# enabled by any member. Listed here so a future `cargo deny` run does not read
-# their absence from the lockfile as a problem.
 skip-tree = []
 
 [sources]

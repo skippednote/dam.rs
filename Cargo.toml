@@ -38,7 +38,6 @@ publish = false
 # Versions verified against crates.io 2026-08-17 (task 0.1). Notable drift from the
 # design-time pins: tantivy 0.22 -> 0.26, rmcp 0.8 -> 3.1, sqlx 0.8 -> 0.9,
 # winnow 0.7 -> 1.0, opentelemetry 0.27 -> 0.32, testcontainers 0.23 -> 0.28.
-# `ort` has no stable release; rc.13 is pinned exactly.
 # The lint policy, in one place. It used to be copied into every member manifest, and by the time
 # anyone looked it had drifted twice: `dam-backup` carried no `[lints]` at all — so
 # `forbid(unsafe_code)` and the clippy denies simply did not apply there — and `dam-pipeline` had
@@ -73,7 +72,6 @@ tower = "0.5"
 tower-http = { version = "0.7", features = ["trace", "cors", "compression-br", "limit", "timeout", "set-header"] }
 hyper = "1"
 utoipa = { version = "5.5", features = ["axum_extras", "uuid", "chrono"] }
-utoipa-axum = "0.2"
 
 # ── database ──────────────────────────────────────────────────────────────────
 # `migrate` drives both migrations/global and migrations/tenant (see §5.3).
@@ -129,16 +127,10 @@ fast_image_resize = { version = "6", features = ["image"] }
 kamadak-exif = "0.6"
 image_hasher = "3.1"      # pHash / dHash for near-duplicate detection
 symphonia = { version = "0.6", features = ["all-codecs"] }
-pdfium-render = { version = "0.9" }  # members mark this optional
 infer = "0.22"          # magic-byte sniffing; never trust client Content-Type
 
 # ── AI ────────────────────────────────────────────────────────────────────────
-# ort = ONNX Runtime bindings: SigLIP/CLIP embeddings, OCR, face detect+embed,
-# saliency. Pre-1.0 and the API still shifts between rcs — pin exactly.
-ort = { version = "2.0.0-rc.13" }      # members mark this optional
 ndarray = "0.17"
-tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
-whisper-rs = { version = "0.16" }      # members mark this optional
 # No official Anthropic Rust SDK — dam-ai speaks raw HTTP to /v1/messages.
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
 eventsource-stream = "0.2"   # SSE for streaming Claude responses
@@ -147,7 +139,6 @@ eventsource-stream = "0.2"   # SSE for streaming Claude responses
 rmcp = { version = "3.1", features = ["server", "transport-streamable-http-server"] }
 
 # ── auth ──────────────────────────────────────────────────────────────────────
-openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
 jsonwebtoken = "9"
 argon2 = "0.5"
 hmac = "0.12"
@@ -189,8 +180,6 @@ opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = [
     "trace", "http-proto", "reqwest-client",
 ] }
-metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
 
 # ── errors, config, CLI, misc ─────────────────────────────────────────────────
 thiserror = "2"
@@ -207,8 +196,7 @@ tempfile = "3"
 rand = "0.10"
 
 # ── dev / test (inherited via `dev-dependencies` in members) ──────────────────
-insta = { version = "1", features = ["json", "redactions"] }
-proptest = "1"
+# criterion and wiremock are declared ahead of the work that is about to use them; no member depends on them yet.
 criterion = "0.5"
 wiremock = "0.6"        # stub the Anthropic API in tests
 # Every test that touches Postgres or S3 runs against a real container (D17).
@@ -218,7 +206,6 @@ wiremock = "0.6"        # stub the Anthropic API in tests
 #   FakeS3Store tiering state machine, needs a controllable clock
 # Neither Garage nor SeaweedFS has a testcontainers module; both use GenericImage.
 testcontainers = "0.28"
-testcontainers-modules = { version = "0.15", features = ["postgres"] }
 
 [profile.release]
 lto = "thin"
@@ -239,7 +226,7 @@ debug = "line-tables-only"
 [profile.test]
 debug = "line-tables-only"
 
-# Media and AI workers are CPU-bound; debug builds of image/vips/ort are
+# Media and AI workers are CPU-bound; debug builds of the image-decoding crates are
 # unusably slow, so optimise dependencies even in dev.
 [profile.dev.package."*"]
 opt-level = 2
