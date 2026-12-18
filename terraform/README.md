@@ -3,6 +3,7 @@
 | Stack | What it is |
 |---|---|
 | `aws-dev/` | The single-host dev deployment: one EC2 instance, single-AZ RDS, S3, KMS, ECR. |
+| `aws-prod/` | The Phase 1 production shape (ECS Fargate, ALB + WAF, Multi-AZ RDS + Proxy, EFS index). Validated only, never applied. Read its README first. |
 | `nightly-ci/` | The IAM identity the nightly S3/Glacier conformance run uses. |
 
 Apply is by hand; CI only checks `fmt` and `validate`. Nothing here is applied automatically.
