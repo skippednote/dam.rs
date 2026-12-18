@@ -56,6 +56,17 @@ pub enum ModelError {
     #[error("{0}")]
     Transient(String),
 
+    /// The answer stopped at the output limit before it was finished.
+    ///
+    /// Its own variant rather than [`Self::Unreadable`], because the two send somebody to different fixes: a
+    /// truncated answer is a limit set too low, not a wire format that changed. On a thinking model the limit is
+    /// shared with the reasoning, so it can be reached with the answer barely started — Haiku 5.5 describing a
+    /// photograph at high effort cut its JSON off at the 29th character. Carries the limit that was hit.
+    ///
+    /// Not transient: the same ask at the same limit tends to stop in the same place.
+    #[error("the answer was cut off at the {0}-token output limit")]
+    Truncated(u32),
+
     /// The provider answered with something this build cannot read.
     ///
     /// A wire-format change, a truncated body, a schema the model ignored. Not transient: retrying an

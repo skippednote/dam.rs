@@ -316,3 +316,35 @@ async fn a_rejected_key_is_permanent_on_the_batch_endpoints_too() {
         ModelError::Unauthorised
     ));
 }
+
+#[tokio::test]
+async fn a_batch_answer_cut_off_at_the_limit_is_an_error_not_an_answer() {
+    // The synchronous path's `ModelError::Truncated`, in a batch. As an `Answered` it would reach the reader as
+    // JSON that does not parse — the right outcome for the wrong reason, and a message that points nowhere.
+    let line = json!({
+        "custom_id": "run-0001",
+        "result": {
+            "type": "succeeded",
+            "message": {
+                "id": "msg_1",
+                "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "{\"tags\":[\"do"}],
+                "stop_reason": "max_tokens",
+                "usage": {"input_tokens": 40, "output_tokens": 1024},
+            },
+        },
+    });
+    let transport = Arc::new(Recorded::script(vec![Reply::Text(
+        200,
+        format!("{line}\n"),
+    )]));
+    let results = client(transport)
+        .results("msgbatch_01")
+        .await
+        .expect("results");
+    assert!(
+        matches!(&results[0].outcome, BatchOutcome::Errored(why) if why.contains("output limit")),
+        "{:?}",
+        results[0].outcome
+    );
+}

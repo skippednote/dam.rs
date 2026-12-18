@@ -180,6 +180,10 @@ impl Model for OpenAiCompatibleModel {
         if choice.get("finish_reason").and_then(|v| v.as_str()) == Some("content_filter") {
             return Err(ModelError::Declined(None));
         }
+        // OpenAI's spelling of Anthropic's `max_tokens` stop — see `ModelError::Truncated`.
+        if choice.get("finish_reason").and_then(|v| v.as_str()) == Some("length") {
+            return Err(ModelError::Truncated(ask.max_tokens));
+        }
 
         let text = choice
             .pointer("/message/content")

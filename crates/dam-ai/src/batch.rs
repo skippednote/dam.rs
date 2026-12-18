@@ -312,6 +312,12 @@ fn read_line(value: &serde_json::Value) -> Result<BatchResult, ModelError> {
                         .and_then(|value| value.as_str())
                         .map(str::to_owned),
                 )
+            } else if message.get("stop_reason").and_then(|v| v.as_str()) == Some("max_tokens") {
+                // The synchronous path's `ModelError::Truncated`. A batch result carries no ask, so the limit is
+                // not named; the error still says which fix to reach for.
+                BatchOutcome::Errored(
+                    "the answer was cut off at the output limit before it was finished".to_owned(),
+                )
             } else {
                 BatchOutcome::Answered(completion(message))
             }
