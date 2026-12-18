@@ -1,41 +1,123 @@
-# Grouped, and monthly rather than weekly.
+# Weekly, and grouped so that routine churn and breaking changes never share a pull request.
 #
-# This workspace has several hundred transitive dependencies across cargo, pnpm and the actions
-# themselves. Ungrouped weekly updates on a repository this size produce more pull requests than
-# anyone reads, and a queue nobody reads is indistinguishable from no queue — the same failure mode
-# as a nightly job that reports success while running nothing.
+# This workspace has several hundred transitive dependencies across cargo, pnpm, docker, terraform,
+# composer and the actions themselves. Ungrouped updates on a repository this size produce more pull
+# requests than anyone reads, and a queue nobody reads is indistinguishable from no queue. So every
+# ecosystem gets two groups: `<eco>-minor-patch` (one PR for the routine churn) and `<eco>-major`
+# (one PR for the breaking changes, which is where review time should go). The earlier config
+# excluded majors altogether, which meant nobody was ever told about SvelteKit 3, vitest 5 or
+# jsonwebtoken 12.
 #
-# So: one PR per ecosystem per month for the routine churn, and security advisories arrive
-# separately and immediately regardless of this schedule. `cargo deny check advisories` runs in CI
-# on every push as the other half of that, so an advisory is a red build rather than a notification.
+# Security advisories arrive separately and immediately regardless of this schedule.
+# `cargo deny check advisories` runs in CI on every push as the other half of that, so an advisory is
+# a red build rather than a notification.
 version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: monthly
-    open-pull-requests-limit: 3
+      interval: weekly
+    open-pull-requests-limit: 5
     groups:
-      cargo:
+      cargo-minor-patch:
         patterns: ["*"]
         update-types: [minor, patch]
+      cargo-major:
+        patterns: ["*"]
+        update-types: [major]
 
   - package-ecosystem: npm
     directory: /web
     schedule:
-      interval: monthly
-    open-pull-requests-limit: 3
+      interval: weekly
+    open-pull-requests-limit: 5
     groups:
-      npm:
+      npm-minor-patch:
         patterns: ["*"]
         update-types: [minor, patch]
+      npm-major:
+        patterns: ["*"]
+        update-types: [major]
 
   # Pinned by major elsewhere, but an action that stops being maintained is a supply-chain problem
   # rather than a version problem, and this is the only thing that surfaces it.
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
+      interval: weekly
+    open-pull-requests-limit: 5
     groups:
-      actions:
+      github-actions-minor-patch:
         patterns: ["*"]
+        update-types: [minor, patch]
+      github-actions-major:
+        patterns: ["*"]
+        update-types: [major]
+
+  # Base images: the root Dockerfile (damd) and web/Dockerfile.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      docker-major:
+        patterns: ["*"]
+        update-types: [major]
+
+  - package-ecosystem: docker
+    directory: /web
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      docker-major:
+        patterns: ["*"]
+        update-types: [major]
+
+  # One entry per stack directory; dependabot does not recurse.
+  - package-ecosystem: terraform
+    directory: /terraform/aws-dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      terraform-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      terraform-major:
+        patterns: ["*"]
+        update-types: [major]
+
+  - package-ecosystem: terraform
+    directory: /terraform/nightly-ci
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      terraform-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      terraform-major:
+        patterns: ["*"]
+        update-types: [major]
+
+  # The Drupal module. It has no lockfile, so this tracks the constraints in composer.json.
+  - package-ecosystem: composer
+    directory: /integrations/drupal
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      composer-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      composer-major:
+        patterns: ["*"]
+        update-types: [major]
