@@ -28,6 +28,13 @@ use dam_core::TenantSlug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tantivy::TantivyError;
+use tantivy::directory::error::LockError;
+
+/// How often [`IndexPool::writer_for_one_commit`] looks at a busy lock again. Short, because the writer holding
+/// it is releasing it after a single commit.
+const LOCK_POLL: Duration = Duration::from_millis(50);
 use tantivy::{Index, IndexReader, IndexWriter};
 
 /// How the pool is sized.
@@ -225,6 +232,60 @@ impl IndexPool {
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         self.writers.insert(key, Arc::clone(&writer)).await;
         Ok(writer)
+    }
+
+    /// A writer for one commit, owned by the caller and released when it is dropped.
+    ///
+    /// For a process that is not the only writer. [`Self::writer`] keeps its writer, and with it Tantivy's
+    /// per-index lock, for as long as the cache keeps the entry, and nothing expires one: the first worker to
+    /// index a tenant held that tenant's lock for its whole lifetime, so every other worker's index job failed
+    /// on `LockBusy` until it ran out of attempts and died. Found by running four workers against one import —
+    /// 32 index jobs dead within minutes, each one an asset missing from search.
+    ///
+    /// Not cached, on purpose: the lock is held from here until the caller drops the writer, which for an
+    /// index job is one add and one commit. A busy lock is waited on for up to `wait`, because a lock held
+    /// that briefly is ordinary contention, and failing the job instead would send it into the queue's
+    /// exponential backoff for something that clears in milliseconds.
+    ///
+    /// # Errors
+    /// [`Error::Tantivy`] when the lock is still busy after `wait`, or the index cannot take a writer.
+    pub async fn writer_for_one_commit(
+        &self,
+        tenant: &TenantSlug,
+        schema: &IndexSchema,
+        wait: Duration,
+    ) -> Result<IndexWriter> {
+        let open = self.get(tenant, schema).await?;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match open
+                .index()
+                .writer::<tantivy::TantivyDocument>(self.config.writer_memory_bytes)
+            {
+                Ok(writer) => return Ok(writer),
+                Err(TantivyError::LockFailure(LockError::LockBusy, _))
+                    if tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(LOCK_POLL).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Gives back a writer from [`Self::writer_for_one_commit`], after the merges its commit started.
+    ///
+    /// Not a plain `drop`, because dropping a Tantivy writer kills its merge threads. A commit adds a segment
+    /// and may start a merge in the background; a writer that lived for one commit and was then dropped never
+    /// let one finish, so every index job left one more segment behind. Found the same day as the lock: 409
+    /// segments for 4,980 assets, each new writer opening all of them, holding the lock longer, and pushing
+    /// other workers past their wait. Waiting here keeps the count bounded by the merge policy, at the cost of
+    /// holding the lock for the merge a commit triggered — the same work the cached writer did in the background.
+    ///
+    /// # Errors
+    /// [`Error::Tantivy`] when a merge thread failed or panicked.
+    pub fn release(writer: IndexWriter) -> Result<()> {
+        writer.wait_merging_threads().map_err(Error::from)
     }
 
     /// Drops a tenant's cached index and writer.

@@ -279,3 +279,139 @@ fn the_fixed_field_names_are_stable() {
     assert_eq!(schema::TEXT_BLOB, "text");
     assert_eq!(schema::METADATA, "metadata");
 }
+
+/// One document, through a writer the caller owns.
+fn add_one(writer: &mut tantivy::IndexWriter, schema: &IndexSchema, id: &str) {
+    let mut doc = TantivyDocument::new();
+    doc.add_text(schema.asset_id(), id);
+    doc.add_bool(schema.deleted(), false);
+    doc.add_text(schema.text(), id);
+    writer.add_document(doc).expect("add");
+    writer.commit().expect("commit");
+}
+
+#[tokio::test]
+async fn workers_take_turns_at_one_tenants_index() {
+    // Two pools on one directory are two worker processes: Tantivy's lock is a file in the index directory,
+    // so it is shared between them exactly as it is between processes. The bug this pins: the cached writer
+    // held that lock for the life of the process, and every index job on the second worker died on
+    // `LockBusy`. A writer for one commit must release it on drop.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = index_schema();
+    let tenant = TenantSlug::new("shared").expect("slug");
+    let first =
+        IndexPool::new(PoolConfig::new(dir.path()).with_writer_memory_bytes(15 * 1024 * 1024));
+    let second =
+        IndexPool::new(PoolConfig::new(dir.path()).with_writer_memory_bytes(15 * 1024 * 1024));
+    let wait = std::time::Duration::from_secs(5);
+
+    for round in 0..3 {
+        let mut writer = first
+            .writer_for_one_commit(&tenant, &schema, wait)
+            .await
+            .expect("the first worker takes the lock");
+        add_one(&mut writer, &schema, &format!("first-{round}"));
+        drop(writer);
+
+        let mut writer = second
+            .writer_for_one_commit(&tenant, &schema, wait)
+            .await
+            .expect("the second worker gets the lock the first released");
+        add_one(&mut writer, &schema, &format!("second-{round}"));
+    }
+
+    let fresh = IndexPool::new(PoolConfig::new(dir.path()));
+    let open = fresh.get(&tenant, &schema).await.expect("open");
+    assert_eq!(
+        open.searcher().search(&AllQuery, &Count).expect("search"),
+        6,
+        "every commit from both workers must be in the index"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_lock_is_waited_for_rather_than_failed() {
+    // The wait is the point: a lock held for one commit is contention, not a failure, and failing would send
+    // the job into exponential backoff for something that clears in milliseconds.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = index_schema();
+    let tenant = TenantSlug::new("contended").expect("slug");
+    let holder =
+        IndexPool::new(PoolConfig::new(dir.path()).with_writer_memory_bytes(15 * 1024 * 1024));
+    let waiter =
+        IndexPool::new(PoolConfig::new(dir.path()).with_writer_memory_bytes(15 * 1024 * 1024));
+
+    let held = holder
+        .writer_for_one_commit(&tenant, &schema, std::time::Duration::ZERO)
+        .await
+        .expect("holder takes the lock");
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(held);
+    });
+
+    waiter
+        .writer_for_one_commit(&tenant, &schema, std::time::Duration::from_secs(5))
+        .await
+        .expect("the waiter gets the lock once the holder drops it");
+    release.await.expect("release task");
+}
+
+#[tokio::test]
+async fn a_lock_held_past_the_wait_is_an_error() {
+    // And the wait is bounded: a lock that stays busy fails the job as transient, so the queue's backoff takes
+    // over instead of a worker blocking indefinitely.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = index_schema();
+    let tenant = TenantSlug::new("stuck").expect("slug");
+    let holder =
+        IndexPool::new(PoolConfig::new(dir.path()).with_writer_memory_bytes(15 * 1024 * 1024));
+    let waiter =
+        IndexPool::new(PoolConfig::new(dir.path()).with_writer_memory_bytes(15 * 1024 * 1024));
+
+    let _held = holder
+        .writer(&tenant, &schema)
+        .await
+        .expect("cached writer holds the lock");
+    let refused = waiter
+        .writer_for_one_commit(&tenant, &schema, std::time::Duration::from_millis(200))
+        .await;
+    assert!(
+        refused.is_err(),
+        "a lock still held after the wait must be an error"
+    );
+}
+
+#[tokio::test]
+async fn one_commit_writers_let_their_merges_finish() {
+    // A writer for one commit commits a segment and may start a merge in the background; dropping it kills
+    // the merge. Found on a live import: 449 segments for 4,980 assets, one per index job, each new writer
+    // opening all of them and holding the lock a little longer. `release` waits for the merge, so the count
+    // stays where the merge policy puts it rather than growing with every job.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = index_schema();
+    let tenant = TenantSlug::new("merges").expect("slug");
+    let pool =
+        IndexPool::new(PoolConfig::new(dir.path()).with_writer_memory_bytes(15 * 1024 * 1024));
+    let jobs = 60;
+
+    for job in 0..jobs {
+        let mut writer = pool
+            .writer_for_one_commit(&tenant, &schema, std::time::Duration::from_secs(5))
+            .await
+            .expect("writer");
+        add_one(&mut writer, &schema, &format!("asset-{job}"));
+        IndexPool::release(writer).expect("release");
+    }
+
+    let open = pool.get(&tenant, &schema).await.expect("open");
+    let segments = open
+        .index()
+        .searchable_segment_ids()
+        .expect("segments")
+        .len();
+    assert!(
+        segments < jobs / 4,
+        "{jobs} one-commit jobs left {segments} segments; merges are being abandoned"
+    );
+}
