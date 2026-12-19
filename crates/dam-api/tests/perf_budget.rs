@@ -68,25 +68,25 @@ struct Budget {
 // Lower a number when a change makes a request cheaper (the test says by how much). Raise one only with a
 // sentence in the PR saying why the extra statement is worth it.
 const BUDGETS: &[Budget] = &[
-    // Target ≤ 5 (audit P1, P4). Today: 7 to authorise (key, membership, a TenantConn of BEGIN + namespace
-    // check + SET LOCAL, membership again, COMMIT), then a second TenantConn of 3, the page, which have
-    // thumbnails, engagement, which have attachments, and COMMIT.
+    // Target ≤ 5 (audit P1, P4). Was 15. Authorising is now the key and its membership in one statement (an
+    // administrator holds no roles to read); then a TenantConn of 3 (BEGIN, namespace check, SET LOCAL), the
+    // page, which have thumbnails, engagement, which have attachments, and COMMIT.
     Budget {
         route: "grid page",
-        statements: 15,
+        statements: 9,
     },
-    // Target ≤ 5 (audit P2, P4). The grid's shape plus the plan reads (field definitions twice, aliases,
-    // category paths), the visibility re-check of the ranked ids, and then one `assets::detail` per result:
-    // 60 of the 78 are that N+1.
+    // Target ≤ 5 (audit P2, P4). Was 78; authorising is 6 cheaper. The grid's shape plus the plan reads
+    // (field definitions twice, aliases, category paths), the visibility re-check of the ranked ids, and then
+    // one `assets::detail` per result: 60 of the 72 are that N+1.
     Budget {
         route: "search page",
-        statements: 78,
+        statements: 72,
     },
-    // No separate audit target. Authorisation (7), a second TenantConn (3), the row, its renditions, its
+    // No separate audit target. Authorisation (1, was 7), a TenantConn (3), the row, its renditions, its
     // engagement and COMMIT. Held so it cannot grow quietly.
     Budget {
         route: "asset detail",
-        statements: 14,
+        statements: 8,
     },
     // Per tile, on first view (audit P7): the tenant's slug, a TenantConn (3), the derivative, the
     // served-at stamp, COMMIT. Target: the slug cached in process, and the namespace check and SET LOCAL
@@ -102,30 +102,30 @@ const BUDGETS: &[Budget] = &[
         route: "thumbnail revisit",
         statements: 7,
     },
-    // Target ≤ 5 (audit P4): `caller::authorize` alone is 7 for an administrator, and `/me` adds the one
-    // identity read.
+    // Target ≤ 5 (audit P4). Was 8: `caller::authorize` was 7 for an administrator. Now the key and its
+    // membership are one statement and an administrator has no roles to read; `/me` adds the identity read.
     Budget {
         route: "auth: /me as admin",
-        statements: 8,
+        statements: 2,
     },
-    // The same for a caller scoped to an asset group, which is most callers: the role read and
-    // `check_groups_are_renderable` are two statements an administrator's shortcut skips.
+    // The same for a caller scoped to an asset group, which is most callers. Was 10. One more than an
+    // administrator: the roles, read with the rule-based groups they name in the same statement.
     Budget {
         route: "auth: /me as group member",
-        statements: 10,
+        statements: 3,
     },
     // Audit P6: one statement per facet, in sequence — two fields and four built-ins here, so a tenant with
     // more facetable fields pays one more per field. Target: one statement for the rail. This is the rail
     // the grid draws beside an empty query.
     Budget {
         route: "facet rail (browse)",
-        statements: 23,
+        statements: 17,
     },
     // The rail beside a ranked search: one more, the visibility re-check of the index's ids, which are then
     // bound into every facet statement.
     Budget {
         route: "facet rail (search)",
-        statements: 24,
+        statements: 18,
     },
 ];
 

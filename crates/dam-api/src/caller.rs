@@ -136,21 +136,15 @@ pub async fn authorize(
     // See the module docs: no identity, no membership, no grants.
     let identity = authenticated.identity_id.ok_or(Refusal::Forbidden)?;
 
-    // Read here as well as inside `grants_for`, because the two want different things from one row: that function
-    // compiles roles into a predicate, and a caller needs the names themselves for anything shared *with a role*.
-    // One extra read on a table already being consulted, rather than threading a second return value out of the
-    // grant loader and changing every one of its callers.
-    let role_names: Vec<String> = sqlx::query_scalar(
-        "SELECT role_names FROM dam_global.tenant_members WHERE tenant_id = $1 AND identity_id = $2",
-    )
-    .bind(authenticated.tenant_id)
-    .bind(identity)
-    .fetch_optional(global)
-    .await
-    .map_err(dam_db::Error::from)?
-    .unwrap_or_default();
-
-    authorize_as(
+    // The membership came with the key, in the same statement: `auth::authenticate` joins it. A caller needs
+    // the role names themselves as well as the grants they compile to, for anything shared *with a role*.
+    let role_names = authenticated
+        .membership
+        .as_ref()
+        .map(|membership| membership.role_names.clone())
+        .unwrap_or_default();
+    let membership = authenticated.membership.clone();
+    compile(
         global,
         &Authorized {
             tenant_id: authenticated.tenant_id,
@@ -160,6 +154,7 @@ pub async fn authorize(
             scopes: authenticated.scopes,
             role_names,
         },
+        membership.as_ref(),
         action,
     )
     .await
@@ -187,45 +182,50 @@ pub struct Authorized {
 }
 
 /// Compiles the scope an established identity holds for `action`.
+///
+/// Reads the membership as it is now (one statement), then compiles exactly as [`authorize`] does.
 pub async fn authorize_as(
     global: &PgPool,
     who: &Authorized,
     action: Action,
 ) -> Result<Caller, Refusal> {
+    let membership = auth::membership(global, who.tenant_id, who.identity_id).await?;
+    compile(global, who, membership.as_ref(), action).await
+}
+
+/// Loads what `membership` grants and compiles it for `action`: the one place both entry points decide access.
+///
+/// At most one statement, and none for an administrator with no roles: the roles and any rule-based groups they
+/// name are one read on the global pool (`auth::tenant_grants`). It used to open a `TenantConn` for that read —
+/// `BEGIN`, the namespace check, `SET LOCAL`, the roles, the group check, `COMMIT` — on top of reading the
+/// membership twice, so authorising cost seven to nine statements before a handler ran. It also read the
+/// membership on a second pooled connection while holding the first, which sixteen concurrent requests can
+/// deadlock on until the pool times out.
+///
+/// Nothing is cached: a revoked key, a removed member or an edited role takes effect on the next request.
+async fn compile(
+    global: &PgPool,
+    who: &Authorized,
+    membership: Option<&auth::Membership>,
+    action: Action,
+) -> Result<Caller, Refusal> {
     let scopes: Vec<&str> = who.scopes.iter().map(String::as_str).collect();
-    // The role definitions live in the tenant schema and the membership in the global one, which is the D2
-    // boundary rather than an accident — and the tenant side has to be a `TenantConn`, because an
-    // unqualified `FROM roles` resolves through that transaction's `search_path`.
-    let mut conn = dam_db::TenantConn::begin(global, &who.tenant_slug).await?;
-    let grants = auth::grants_for(
-        global,
-        conn.executor(),
-        who.tenant_id,
-        who.identity_id,
-        &scopes,
-    )
-    .await?;
+    let loaded = auth::tenant_grants(global, &who.tenant_slug, membership, &scopes).await?;
 
     let now = chrono::Utc::now();
     // One instant for both, so a role expiring between the two cannot leave a caller holding a permission the
     // predicate no longer reflects.
-    let permissions = grants.permissions_at(now);
-    let predicate = policy::compile(&grants, action, now);
+    let permissions = loaded.grants.permissions_at(now);
+    let predicate = policy::compile(&loaded.grants, action, now);
     if predicate.matches_nothing() {
-        conn.commit().await?;
         return Err(Refusal::Forbidden);
     }
 
     // Refused rather than rendered: decision 4 says a rule-based group is evaluated live, and the language
     // its predicate is written in has no renderer yet. Ignoring the rule would grant *less* than the
     // administrator configured — fail-closed, but silently, so the first anyone would know is an asset that
-    // should have been visible and was not.
-    //
-    // Inside the tenant transaction, because `asset_groups` is a tenant table. It used to run on the global
-    // pool after this commit, where the unqualified name resolved against `dam_global` — so every
-    // group-scoped caller got a 500 from the check meant to protect them.
-    dam_db::access::check_groups_are_renderable(conn.executor(), &predicate).await?;
-    conn.commit().await?;
+    // should have been visible and was not. The groups were read with the roles, so this is not a query.
+    dam_db::access::refuse_rule_groups(&predicate, &loaded.rule_groups)?;
 
     Ok(Caller {
         tenant_id: who.tenant_id,
