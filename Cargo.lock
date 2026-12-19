@@ -1934,6 +1934,7 @@ name = "dam-api"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "async-trait",
  "axum",
  "axum-extra",
  "base64 0.23.1",
@@ -1948,6 +1949,7 @@ dependencies = [
  "dam-search",
  "dam-store",
  "dam-telemetry",
+ "futures",
  "governor",
  "hmac 0.12.1",
  "jsonwebtoken",

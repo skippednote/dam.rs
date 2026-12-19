@@ -39,6 +39,8 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# Stream combinators over a TUS PATCH body, which is read as a stream rather than buffered.
+futures = { workspace = true }
 
 blake3 = { workspace = true }
 
@@ -50,6 +52,8 @@ dam-ai = { path = "../dam-ai", features = ["testing"] }
 dam-store = { path = "../dam-store" }
 # The search router needs an index directory, and a category query is only interesting if `/search` answers it.
 tempfile = { workspace = true }
+# A recording store in the TUS tests implements `BlobStore`, which is an `async_trait`.
+async-trait = { workspace = true }
 
 [lints]
 workspace = true

@@ -155,7 +155,40 @@ pub enum PatchOutcome {
     OffsetConflict { expected: u64, got: u64 },
 }
 
+/// The most of one streamed PATCH held in memory at once.
+///
+/// [`patch_stream`] writes the body out as a part each time this much has arrived, rather than collecting
+/// the whole chunk first. Bigger than [`MIN_PART_SIZE`] so a flushed part is always legal on its own, and
+/// small enough that a few dozen concurrent uploads hold hundreds of megabytes between them rather than a
+/// whole chunk each. It also sets the part size for a client that sends chunks larger than this, which caps
+/// such an upload at S3's 10,000 parts of this size (about 156 GiB); a client sending smaller chunks gets
+/// one part per chunk, exactly as before.
+pub const STREAM_PART_BYTES: usize = 16 * 1024 * 1024;
+
+const _: () = assert!(STREAM_PART_BYTES >= MIN_PART_SIZE);
+
+/// Why a streamed PATCH failed.
+///
+/// Two variants because the caller answers them differently: a body that could not be read is the
+/// client's (it went away, or sent more than the caller allows), and a store failure is ours.
+#[derive(Debug)]
+pub enum StreamError<E> {
+    /// The body stream yielded an error. Nothing was recorded on the session.
+    Body(E),
+    /// The session refused the bytes or the store failed. Nothing was recorded on the session.
+    Store(Error),
+}
+
+impl<E> From<Error> for StreamError<E> {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
 /// Appends a chunk at `at_offset`.
+///
+/// [`patch_stream`] with a body that has already been read. For callers that hold the bytes anyway — a
+/// transfer reading a file, a test — and nothing that serves a request: there, read the body as a stream.
 pub async fn patch<S: ResumableStore + ?Sized>(
     store: &S,
     session: &mut ResumableSession,
@@ -163,6 +196,38 @@ pub async fn patch<S: ResumableStore + ?Sized>(
     chunk: Bytes,
     class: StorageClass,
 ) -> Result<PatchOutcome> {
+    let body = futures::stream::iter([Ok::<_, std::convert::Infallible>(chunk)]);
+    patch_stream(store, session, at_offset, body, class)
+        .await
+        .map_err(|error| match error {
+            StreamError::Store(error) => error,
+            StreamError::Body(never) => match never {},
+        })
+}
+
+/// Appends a body, read as a stream, at `at_offset`.
+///
+/// Everything that can refuse the PATCH without its bytes is checked before the stream is first polled —
+/// the session's state and the offset — so a caller that has already authorised and loaded the session
+/// reads nothing it is going to throw away. The body is then written out a part at a time
+/// ([`STREAM_PART_BYTES`]), so a large chunk is never held whole.
+///
+/// All or nothing as far as `session` is concerned: it changes only when every byte has landed. If the
+/// stream or the store fails part way, parts may already have been uploaded, but the session still names
+/// the old offset and the old part list, and a retry from that offset uploads the same part numbers again
+/// — which S3 treats as replacing them. A multipart upload this call opened is aborted, since the session
+/// will never name it. The tail object is only rewritten or deleted at the end.
+pub async fn patch_stream<S, B, E>(
+    store: &S,
+    session: &mut ResumableSession,
+    at_offset: u64,
+    body: B,
+    class: StorageClass,
+) -> std::result::Result<PatchOutcome, StreamError<E>>
+where
+    S: ResumableStore + ?Sized,
+    B: futures::Stream<Item = std::result::Result<Bytes, E>>,
+{
     session.require_active()?;
 
     if at_offset != session.offset {
@@ -174,65 +239,143 @@ pub async fn patch<S: ResumableStore + ?Sized>(
             got: at_offset,
         });
     }
-    if chunk.is_empty() {
-        return Ok(PatchOutcome::Accepted {
-            new_offset: session.offset,
-        });
+
+    // Worked on a copy, so the caller's session changes only on success — see the doc comment.
+    let mut next = session.clone();
+    match append(store, session, &mut next, body, class).await {
+        Ok(()) => {
+            let new_offset = next.offset;
+            *session = next;
+            Ok(PatchOutcome::Accepted { new_offset })
+        }
+        Err(error) => {
+            // Opened by this call and recorded nowhere: the retry opens its own, so this one would only
+            // hold its parts, billed, until something aborted it. Best effort — the error that matters is
+            // the one being returned.
+            if session.s3_upload_id.is_none()
+                && let Some(opened) = &next.s3_upload_id
+                && let Ok(key) = next.staging_key()
+                && let Err(abort) = store.abort_resumable(&key, opened).await
+            {
+                tracing::warn!(
+                    %abort,
+                    upload = %session.id,
+                    "could not abort a multipart upload a failed PATCH opened"
+                );
+            }
+            Err(error)
+        }
     }
-    if let Some(declared) = session.declared_length {
-        let would_be = session.offset.saturating_add(chunk.len() as u64);
-        if would_be > declared {
-            // Refused before anything is written: a partially-applied over-long chunk would
-            // leave the offset ahead of what the client believes it sent.
-            return Err(Error::Backend(format!(
-                "upload {} declared {declared} bytes; this chunk would take it to {would_be}",
-                session.id
-            )));
+}
+
+/// The body of [`patch_stream`], writing into `next`. `session` is the state before this PATCH.
+async fn append<S, B, E>(
+    store: &S,
+    session: &ResumableSession,
+    next: &mut ResumableSession,
+    body: B,
+    class: StorageClass,
+) -> std::result::Result<(), StreamError<E>>
+where
+    S: ResumableStore + ?Sized,
+    B: futures::Stream<Item = std::result::Result<Bytes, E>>,
+{
+    use futures::StreamExt as _;
+
+    let tail_key = next.tail_key()?;
+    let mut received = 0u64;
+    // The tail first, then the body — order is the whole correctness question here. Read only once a
+    // byte has arrived, so an empty PATCH costs no request.
+    let mut buffer = BytesMut::new();
+    let mut started = false;
+
+    let mut body = std::pin::pin!(body);
+    while let Some(frame) = body.next().await {
+        let frame = frame.map_err(StreamError::Body)?;
+        if frame.is_empty() {
+            continue;
+        }
+        if let Some(declared) = next.declared_length {
+            let would_be = session
+                .offset
+                .saturating_add(received)
+                .saturating_add(frame.len() as u64);
+            if would_be > declared {
+                // Refused before these bytes are written, and before anything is recorded: an
+                // over-long chunk applied in part would leave the offset ahead of what the client
+                // believes it sent.
+                return Err(StreamError::Store(Error::Backend(format!(
+                    "upload {} declared {declared} bytes; this chunk would take it to {would_be}",
+                    session.id
+                ))));
+            }
+        }
+
+        if !started {
+            buffer = read_tail(store, session, &tail_key).await?;
+            started = true;
+        }
+        buffer.extend_from_slice(&frame);
+        received += frame.len() as u64;
+
+        if buffer.len() >= STREAM_PART_BYTES {
+            // Uploaded as soon as it is a legal part, so what is held is bounded by this constant
+            // rather than by the size of the chunk.
+            let part = buffer.split().freeze();
+            upload_parts(store, next, part, class).await?;
         }
     }
 
-    // Tail first, then the new chunk — order is the whole correctness question here.
-    let tail_key = session.tail_key()?;
-    let mut buffer = if session.tail_len > 0 {
-        let existing = store.get(&tail_key, None).await?.into_bytes(&tail_key)?;
-        if existing.len() as u64 != session.tail_len {
-            // The session and the store disagree. Continuing would assemble the wrong bytes,
-            // and a wrong object under a content-addressed key is worse than a failed upload.
-            return Err(Error::Backend(format!(
-                "upload {}: tail object is {} bytes but the session records {} — refusing to \
-                 assemble from inconsistent state",
-                session.id,
-                existing.len(),
-                session.tail_len
-            )));
-        }
-        let mut buf = BytesMut::with_capacity(existing.len() + chunk.len());
-        buf.extend_from_slice(&existing);
-        buf
-    } else {
-        BytesMut::with_capacity(chunk.len())
-    };
-    buffer.extend_from_slice(&chunk);
-    let buffer = buffer.freeze();
+    if !started {
+        // Nothing arrived: nothing to write, and the offset stands.
+        return Ok(());
+    }
+    let rest = buffer.freeze();
 
-    if buffer.len() >= MIN_PART_SIZE {
+    if rest.len() >= MIN_PART_SIZE {
         // Large enough to be a legal part. Uploaded whole rather than split at exactly 5 MiB:
         // any size between the minimum and 5 GiB is legal, and fewer parts means fewer
         // requests and a shorter completion list.
-        upload_parts(store, session, buffer, class).await?;
-        if session.tail_len > 0 {
-            store.delete(&tail_key).await?;
-            session.tail_len = 0;
-        }
+        upload_parts(store, next, rest, class).await?;
+        next.tail_len = 0;
+    } else if !rest.is_empty() {
+        next.tail_len = rest.len() as u64;
+        store.put(&tail_key, rest, class).await?;
     } else {
-        store.put(&tail_key, buffer.clone(), class).await?;
-        session.tail_len = buffer.len() as u64;
+        // Everything, the old tail included, went out in parts.
+        next.tail_len = 0;
+    }
+    if session.tail_len > 0 && next.tail_len == 0 {
+        store.delete(&tail_key).await?;
     }
 
-    session.offset += chunk.len() as u64;
-    Ok(PatchOutcome::Accepted {
-        new_offset: session.offset,
-    })
+    next.offset = session.offset + received;
+    Ok(())
+}
+
+/// The bytes parked in the tail object, checked against what the session says is there.
+async fn read_tail<S: ResumableStore + ?Sized>(
+    store: &S,
+    session: &ResumableSession,
+    tail_key: &Key,
+) -> Result<BytesMut> {
+    if session.tail_len == 0 {
+        return Ok(BytesMut::new());
+    }
+    // Bounded: a tail is always under `MIN_PART_SIZE`, or it would have been uploaded as a part.
+    let existing = store.get(tail_key, None).await?.into_bytes(tail_key)?;
+    if existing.len() as u64 != session.tail_len {
+        // The session and the store disagree. Continuing would assemble the wrong bytes,
+        // and a wrong object under a content-addressed key is worse than a failed upload.
+        return Err(Error::Backend(format!(
+            "upload {}: tail object is {} bytes but the session records {} — refusing to \
+             assemble from inconsistent state",
+            session.id,
+            existing.len(),
+            session.tail_len
+        )));
+    }
+    Ok(BytesMut::from(existing.as_ref()))
 }
 
 /// Uploads `buffer` as one or more parts, opening the multipart upload if needed.
