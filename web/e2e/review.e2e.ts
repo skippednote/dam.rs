@@ -143,10 +143,10 @@ test('yes and no are both one click and both recorded', async ({ page }) => {
 	});
 	await page.goto('/review');
 
-	await page.getByRole('button', { name: /^Confirm Footwear/ }).click();
+	await page.getByRole('button', { name: /^Yes, confirm Footwear/ }).click();
 	await expect(page.getByRole('status')).toContainText('Confirmed Footwear');
 
-	await page.getByRole('button', { name: /^Reject Outdoor/ }).click();
+	await page.getByRole('button', { name: /^No, reject Outdoor/ }).click();
 	await expect(page.getByRole('status')).toContainText('Rejected Outdoor');
 
 	expect(recorder.decisions).toEqual([
@@ -162,15 +162,15 @@ test('a decided tag leaves the list without the rest reordering', async ({ page 
 	await page.goto('/review');
 	await expect(page.getByText('4 proposals across 1 asset.')).toBeVisible();
 
-	await page.getByRole('button', { name: /^Confirm Outdoor/ }).click();
+	await page.getByRole('button', { name: /^Yes, confirm Outdoor/ }).click();
 
 	await expect(page.getByText('3 proposals across 1 asset.')).toBeVisible();
 	// Its buttons are gone, which is the assertion that means "left the list" — the word itself is still on
 	// screen in the confirmation message, and asserting on that would pass for the wrong reason.
-	await expect(page.getByRole('button', { name: /^Confirm Outdoor/ })).toBeHidden();
+	await expect(page.getByRole('button', { name: /^Yes, confirm Outdoor/ })).toBeHidden();
 	// The others are where they were: the mock would have returned the full list again on a reload, so this
 	// also proves the screen did not reload.
-	expect(await page.getByRole('button', { name: /^Confirm Footwear/ }).count()).toBe(1);
+	expect(await page.getByRole('button', { name: /^Yes, confirm Footwear/ }).count()).toBe(1);
 	await expect(page.getByText('Studio')).toBeVisible();
 });
 
@@ -179,7 +179,7 @@ test('a stale click is explained rather than silently ignored', async ({ page })
 	// decide, and the person clicking deserves to know why nothing happened.
 	await connect(page, { decideStatus: 404 });
 	await page.goto('/review');
-	await page.getByRole('button', { name: /^Confirm Footwear/ }).click();
+	await page.getByRole('button', { name: /^Yes, confirm Footwear/ }).click();
 	await expect(page.getByRole('alert')).toContainText('already decided');
 });
 

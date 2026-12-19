@@ -53,6 +53,10 @@
 	} from 'phosphor-svelte';
 	let collapsed = $state(false);
 	let darkMode = $state(true);
+	// The accessible name has to contain the visible label ("Light mode" / "Dark mode"), or a
+	// voice-control user saying what they see ("click Dark mode") hits nothing (WCAG 2.5.3).
+	// axe 4.14 enforces this as label-content-name-mismatch; the old "Use dark theme" did not match.
+	const themeLabel = $derived(darkMode ? 'Switch to light mode' : 'Switch to dark mode');
 
 	onMount(() => {
 		// Branding is loaded here because this is the one component on every route, and the store guards
@@ -271,8 +275,8 @@
 				type="button"
 				class="mb-1 flex h-9 w-full items-center gap-2.5 rounded-md px-2 text-xs text-muted hover:bg-surface hover:text-fg"
 				onclick={toggleTheme}
-				aria-label={darkMode ? 'Use light theme' : 'Use dark theme'}
-				title={collapsed ? (darkMode ? 'Use light theme' : 'Use dark theme') : undefined}
+				aria-label={themeLabel}
+				title={collapsed ? themeLabel : undefined}
 			>
 				{#if darkMode}
 					<Sun size={17} aria-hidden="true" />
