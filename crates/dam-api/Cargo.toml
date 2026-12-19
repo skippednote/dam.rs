@@ -43,7 +43,8 @@ tracing = { workspace = true }
 blake3 = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# `net` and `io-util` for the protocol relay `perf_budget.rs` counts statements through.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 dam-db = { path = "../dam-db", features = ["testing"] }
 # The recorded transport, so the credential-verify route can be driven without a key or a network.
 dam-ai = { path = "../dam-ai", features = ["testing"] }
