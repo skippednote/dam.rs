@@ -71,10 +71,10 @@ async function connect(
 	// No key in local storage: a portal visitor has no account, and the page must work without one. The base is
 	// still needed so the client knows where the API is.
 	await page.addInitScript(() => {
-		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8099');
+		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8080');
 	});
 
-	await page.route('**/127.0.0.1:8099/**', async (route) => {
+	await page.route('**/127.0.0.1:8080/**', async (route) => {
 		const url = new URL(route.request().url());
 		if (url.pathname.startsWith('/portal/')) {
 			recorder.visits.push({

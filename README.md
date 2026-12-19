@@ -88,8 +88,10 @@ mise run dev:worker
 mise run dev:web
 ```
 
-Open the URL printed by Vite, visit Settings, and paste the generated key. The worker is required: uploads
-remain in staging until it verifies, promotes, derives, and indexes them.
+Open the URL printed by Vite, visit Settings, and paste the generated key. The API address defaults to
+`http://127.0.0.1:8080`, the port `dev:api` listens on; change it there only if you moved the API with
+`DAMRS_SERVER__PORT`. The worker is required: uploads remain in staging until it verifies, promotes, derives,
+and indexes them.
 
 ## Verification
 

@@ -127,10 +127,10 @@ async function connect(page: Page, options: { body?: Insights; refuse?: number }
 
 	await page.addInitScript(() => {
 		localStorage.setItem('damrs.api_key', 'damrs_test_key');
-		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8099');
+		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8080');
 	});
 
-	await page.route('**/127.0.0.1:8099/**', async (route) => {
+	await page.route('**/127.0.0.1:8080/**', async (route) => {
 		const url = new URL(route.request().url());
 		if (url.pathname === '/insights/export.csv') {
 			// Recorded with its window, because an export that ignored the chosen range would silently be a
