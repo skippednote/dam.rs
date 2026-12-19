@@ -1121,6 +1121,141 @@ async fn a_tenant_with_no_caps_is_not_capped(f: &Fixture) {
     assert_eq!(response.status(), StatusCode::CREATED);
 }
 
+/// Sets a hard cap on `acme` and the level the metering pass last measured.
+async fn hard_cap(f: &Fixture, key: &str, limit: i64, level: i64) {
+    let tenant_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM dam_global.tenants WHERE slug = 'acme'")
+            .fetch_one(&f.global)
+            .await
+            .expect("tenant");
+    let mut conn = f.global.acquire().await.expect("connection");
+    dam_db::quotas::set(
+        &mut conn,
+        tenant_id,
+        key,
+        &dam_db::quotas::Quota {
+            limit_value: limit,
+            warn_at_fraction: 0.8,
+            enforcement: dam_db::quotas::Enforcement::Hard,
+        },
+    )
+    .await
+    .expect("cap");
+    dam_db::quotas::observe(
+        &mut conn,
+        tenant_id,
+        key,
+        dam_db::quotas::month_start(chrono::Utc::now()),
+        level,
+    )
+    .await
+    .expect("observe");
+}
+
+async fn lift_caps(f: &Fixture) {
+    sqlx::query(
+        "DELETE FROM dam_global.tenant_quotas \
+         WHERE tenant_id = (SELECT id FROM dam_global.tenants WHERE slug = 'acme')",
+    )
+    .execute(&f.global)
+    .await
+    .expect("lift");
+}
+
+fn open_upload(f: &Fixture, path: &str, length: u64) -> Request<Body> {
+    Request::post(path)
+        .header(header::AUTHORIZATION, format!("Bearer {}", f.key))
+        .header("Tus-Resumable", TUS_VERSION)
+        .header("Upload-Length", length.to_string())
+        .body(Body::empty())
+        .expect("request")
+}
+
+async fn reason(response: axum::http::Response<Body>) -> serde_json::Value {
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("a refusal over a cap carries a JSON body")
+}
+
+/// The storage cap counts the upload being asked for, not only what is already stored.
+///
+/// The level is what the library held at the last metering pass. Asking only "is it already at the cap" let a
+/// tenant a few bytes under its limit start an upload of any size, up to the deployment's maximum, and the cap
+/// meant nothing for exactly the uploads it exists for.
+async fn an_upload_that_would_cross_the_storage_cap_is_refused(f: &Fixture) {
+    hard_cap(f, dam_db::quotas::STORAGE_BYTES, 10_000, 9_000).await;
+
+    for path in ["/uploads", "/uploads/presign"] {
+        let response = send(&f.app, open_upload(f, path, 2_000)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::INSUFFICIENT_STORAGE,
+            "{path}: 9,000 stored plus 2,000 declared is past a hard cap of 10,000",
+        );
+        let body = reason(response).await;
+        assert_eq!(body["quota_key"], "storage_bytes", "{path}: names the cap");
+        assert!(
+            body["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("storage_bytes")),
+            "{path}: and says so in words: {body}"
+        );
+
+        // Under the cap is fine, including landing exactly on it.
+        let response = send(&f.app, open_upload(f, path, 1_000)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "{path}: an upload that fits under the cap is accepted",
+        );
+    }
+
+    lift_caps(f).await;
+}
+
+/// The presigned intake is held to the same caps as the resumable one.
+///
+/// It had no check at all, so a tenant refused by `POST /uploads` for being over a hard cap could upload the
+/// same file through `POST /uploads/presign`.
+async fn a_presigned_upload_over_a_hard_cap_is_refused(f: &Fixture) {
+    hard_cap(f, dam_db::quotas::ASSET_COUNT, 10, 10).await;
+
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM upload_sessions")
+        .fetch_one(&f.tenant)
+        .await
+        .expect("count");
+    let response = send(&f.app, open_upload(f, "/uploads/presign", 1_024)).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::INSUFFICIENT_STORAGE,
+        "a presign over a hard cap is refused like a TUS create",
+    );
+    assert_eq!(reason(response).await["quota_key"], "asset_count");
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM upload_sessions")
+        .fetch_one(&f.tenant)
+        .await
+        .expect("count");
+    assert_eq!(after, before, "and no session or URL is issued");
+
+    lift_caps(f).await;
+    let response = send(&f.app, open_upload(f, "/uploads/presign", 1_024)).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "with the cap lifted, the same request is accepted",
+    );
+}
+
+#[tokio::test]
+async fn caps_cover_both_intakes_and_the_upload_itself() {
+    let f = fixture().await;
+    an_upload_that_would_cross_the_storage_cap_is_refused(&f).await;
+    a_presigned_upload_over_a_hard_cap_is_refused(&f).await;
+}
+
 #[tokio::test]
 async fn caps_are_enforced_before_a_byte_moves() {
     let f = fixture().await;

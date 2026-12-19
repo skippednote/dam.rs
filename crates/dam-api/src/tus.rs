@@ -229,45 +229,7 @@ pub(crate) async fn create(
     // The tenant's caps, checked here for exactly the reason above (G19). Refusing at finalise would be a
     // correct answer given far too late: the worker runs from a queue, so the client would have uploaded the
     // whole file and be waiting on a job that was always going to refuse it.
-    //
-    // Levels rather than flows, so the numbers come from the metering pass rather than from a counter this
-    // request increments — see `dam_db::quotas::observe`. Which means the check is one indexed read and is
-    // slightly behind: a tenant crosses a cap and keeps uploading until the next pass. That is the same
-    // bounded overshoot `quotas` documents for AI spend, and the alternative — recounting the library on the
-    // path of every upload — is worse by a wide margin.
-    //
-    // A soft cap warns and proceeds, which is the point of having two enforcement modes: a hard cap on ingest
-    // loses a customer's work, so it is a choice an operator makes deliberately per tenant.
-    {
-        let mut conn = dam_db::TenantConn::begin(&state.global, &caller.tenant_slug).await?;
-        let period = dam_db::quotas::month_start(chrono::Utc::now());
-        for key in [dam_db::quotas::STORAGE_BYTES, dam_db::quotas::ASSET_COUNT] {
-            let verdict =
-                dam_db::quotas::check(conn.executor(), caller.tenant_id, key, period).await?;
-            if !verdict.allowed() {
-                conn.rollback().await?;
-                tracing::warn!(
-                    tenant = %caller.tenant_id,
-                    quota = key,
-                    ?verdict,
-                    "refusing an upload over a hard cap",
-                );
-                return Err(Refusal::OverQuota);
-            }
-            if let dam_db::quotas::Verdict::Warned { used, limit } = verdict {
-                // Logged rather than returned: a TUS response carries no body, and a warning that stopped the
-                // upload would be a hard cap by another name.
-                tracing::info!(
-                    tenant = %caller.tenant_id,
-                    quota = key,
-                    used,
-                    limit,
-                    "a tenant is past its warning line",
-                );
-            }
-        }
-        conn.commit().await?;
-    }
+    refuse_over_caps(&state, &caller, declared).await?;
 
     let metadata = Metadata::parse(header_str(&headers, "upload-metadata").unwrap_or_default());
 
@@ -357,6 +319,9 @@ pub(crate) async fn presign(
     if declared > state.max_upload {
         return Err(Refusal::TooLarge);
     }
+    // The same caps as the resumable path. This intake had none, so a tenant refused by `POST /uploads` for
+    // being over a hard cap could upload the same file here.
+    refuse_over_caps(&state, &caller, Some(declared)).await?;
 
     let metadata = Metadata::parse(header_str(&headers, "upload-metadata").unwrap_or_default());
     let upload_id = uuid::Uuid::new_v4().simple().to_string();
@@ -602,6 +567,69 @@ async fn load(
     }
 }
 
+/// Refuses a new upload that a hard storage or asset cap does not leave room for (G19).
+///
+/// Levels rather than flows, so the numbers come from the metering pass rather than from a counter this request
+/// increments — see `dam_db::quotas::observe`. Which means the check is one indexed read per cap and is
+/// slightly behind: a tenant crosses a cap and keeps uploading until the next pass. That is the same bounded
+/// overshoot `quotas` documents for AI spend, and the alternative — recounting the library on the path of every
+/// upload — is worse by a wide margin.
+///
+/// `declared` is counted against `storage_bytes`. The level is what the library held at the last pass, so
+/// asking only "is the tenant already at the cap" let a tenant 10 MB under a 100 GB cap start a 50 GB upload.
+/// The upload is refused if it would take the level past the limit; one that lands exactly on it fits. A
+/// deferred-length upload has no size to count, and is refused only when the tenant is already at the cap.
+/// The declared length is binding: finalisation refuses an object that does not match it, so a client cannot
+/// declare a small file here and send a large one.
+///
+/// A soft cap warns and proceeds, which is the point of having two enforcement modes: a hard cap on ingest
+/// loses a customer's work, so it is a choice an operator makes deliberately per tenant.
+async fn refuse_over_caps(
+    state: &AppState,
+    caller: &auth::Authenticated,
+    declared: Option<u64>,
+) -> Result<(), Refusal> {
+    use dam_db::quotas;
+
+    let mut conn = dam_db::TenantConn::begin(&state.global, &caller.tenant_slug).await?;
+    let period = quotas::month_start(chrono::Utc::now());
+    let adding = i64::try_from(declared.unwrap_or(0)).unwrap_or(i64::MAX);
+    for (key, adds) in [(quotas::STORAGE_BYTES, adding), (quotas::ASSET_COUNT, 1)] {
+        let Some(quota) = quotas::quota(conn.executor(), caller.tenant_id, key).await? else {
+            // Absence of a cap is not a cap of zero.
+            continue;
+        };
+        let used = quotas::used(conn.executor(), caller.tenant_id, key, period).await?;
+        let verdict = quotas::verdict(&quota, used);
+        let crosses = quota.enforcement == quotas::Enforcement::Hard
+            && used.saturating_add(adds) > quota.limit_value;
+        if !verdict.allowed() || crosses {
+            conn.rollback().await?;
+            tracing::warn!(
+                tenant = %caller.tenant_id,
+                quota = key,
+                used,
+                adds,
+                limit = quota.limit_value,
+                "refusing an upload over a hard cap",
+            );
+            return Err(Refusal::OverQuota(key));
+        }
+        if let quotas::Verdict::Warned { used, limit } = verdict {
+            // Logged rather than returned: a warning that stopped the upload would be a hard cap by another name.
+            tracing::info!(
+                tenant = %caller.tenant_id,
+                quota = key,
+                used,
+                limit,
+                "a tenant is past its warning line",
+            );
+        }
+    }
+    conn.commit().await?;
+    Ok(())
+}
+
 /// Authenticates the bearer token and checks the caller may perform `action`.
 async fn authorize(
     state: &AppState,
@@ -717,7 +745,10 @@ pub(crate) enum Refusal {
     /// **507, not 413.** The distinction is one a client can act on: `TooLarge` means send a smaller file, and
     /// this means nothing they send will work until somebody raises the cap. Collapsing them would have an
     /// integration retrying with progressively smaller files forever.
-    OverQuota,
+    ///
+    /// Carries the quota key, which the response names: the client is the tenant's own, and "which cap" is the
+    /// thing it needs to tell somebody.
+    OverQuota(&'static str),
     UnsupportedMediaType,
     /// The deployment is briefly out of capacity — a connection pool with nothing free.
     ///
@@ -744,7 +775,7 @@ impl IntoResponse for Refusal {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::OverQuota => StatusCode::INSUFFICIENT_STORAGE,
+            Self::OverQuota(_) => StatusCode::INSUFFICIENT_STORAGE,
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -757,6 +788,23 @@ impl IntoResponse for Refusal {
         // client that waits a minute has turned a blip into a stalled upload.
         if matches!(self, Self::Unavailable) {
             return (status, [(axum::http::header::RETRY_AFTER, "1")]).into_response();
+        }
+        // And a cap, which is not detail about anything but the caller's own tenant, and is the one refusal a
+        // client cannot work out from the status alone: which cap, and that waiting will not help. The same
+        // `{"reason": ...}` shape as every other refusal with a body. No numbers: the standing figures are
+        // `GET /quotas`, behind `Manage`.
+        if let Self::OverQuota(key) = self {
+            return (
+                status,
+                axum::Json(serde_json::json!({
+                    "reason": format!(
+                        "this upload would take the tenant over its hard {key} cap; nothing will be accepted \
+                         until the cap is raised or the library is reduced"
+                    ),
+                    "quota_key": key,
+                })),
+            )
+                .into_response();
         }
         status.into_response()
     }
