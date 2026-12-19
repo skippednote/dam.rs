@@ -35,12 +35,19 @@ bytes = { workspace = true }
 c2pa = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 dam-media = { path = ".", features = ["testing"] }
 # The SeaweedFS harness: finalising is validated against a real server, since the ranged
 # reads it relies on are exactly what a fake would get wrong for free.
 dam-store = { path = "../dam-store", features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 uuid = { workspace = true }
+
+# A derive's CPU cost per profile. Run locally against a saved baseline; see the bench's docs.
+# Not a CI gate: shared runners are too noisy for a timing to fail a build.
+[[bench]]
+name = "derive"
+harness = false
 
 [lints]
 workspace = true

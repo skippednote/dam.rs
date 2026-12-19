@@ -24,6 +24,7 @@ uuid = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = { workspace = true }
 dam-db = { path = "../dam-db", features = ["testing"] }
@@ -32,6 +33,12 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 blake3 = { workspace = true }
 sqlx = { workspace = true }
+
+# Indexing throughput, batched and per document. Run locally against a saved baseline; see the bench's docs.
+# Not a CI gate: shared runners are too noisy for a timing to fail a build.
+[[bench]]
+name = "index"
+harness = false
 
 [lints]
 workspace = true

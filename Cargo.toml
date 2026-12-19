@@ -209,7 +209,9 @@ rand = "0.10"
 # ── dev / test (inherited via `dev-dependencies` in members) ──────────────────
 insta = { version = "1", features = ["json", "redactions"] }
 proptest = "1"
-criterion = "0.5"
+# Comparison against a saved baseline is all the benches need (CONTRIBUTING.md, Benchmarks), so no plotting and
+# no rayon: HTML reports are a plotting stack's worth of dependencies for charts nobody opens.
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 wiremock = "0.6"        # stub the Anthropic API in tests
 # Every test that touches Postgres or S3 runs against a real container (D17).
 # Three S3 backends, none of them optional (ARCHITECTURE §20.2-20.3):
