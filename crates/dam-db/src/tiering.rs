@@ -30,6 +30,15 @@
 //! What the scan *does* honour is `applies_to` and `derivative_roles`, because those are the policy's scope
 //! rather than a safety rail: a tenant asking to archive superseded renditions of a particular role is asking
 //! a legitimate question, and the exemption above still answers for the three that back the interface.
+//!
+//! ## An original stays out of a restore-only class until something can stand in for it
+//!
+//! The other half of §2's invariant: only an original *with a proxy* goes cold. Glacier and Deep Archive need
+//! a restore before anything can read them, so an original moved there with no proxy is an asset the grid, the
+//! lightbox and a portal cannot show for up to 48 hours. The scan holds such an original as pinned, with a
+//! reason, until derive has either rendered a proxy or recorded that nothing can draw the file
+//! (`assets.no_preview_reason`) — in which case there is no preview to protect, and waiting would pin it
+//! forever. Glacier IR is not held: it is read in milliseconds.
 
 use crate::Error;
 use chrono::{DateTime, Utc};
@@ -208,7 +217,18 @@ pub async fn candidates(
                             JOIN connectors cx ON cx.id = r.connector_id \
                             WHERE r.asset_id = p.asset_id AND r.state = 'linked' \
                               AND r.usage_count > 0 AND cx.status IN ('active', 'error') \
-                              AND r.synced_at IS NOT NULL AND r.synced_at > $6)) AS pinned, \
+                              AND r.synced_at IS NOT NULL AND r.synced_at > $6) \
+                 -- An original with nothing to show in its place (§2: only an original with a proxy goes
+                 -- cold). Archived, it is a grid cell, a lightbox and a portal page that cannot render for up
+                 -- to 48 hours. Only for a target that needs a restore to read ($7): Glacier IR is
+                 -- milliseconds away, so moving there loses nothing a viewer would notice. Released by either
+                 -- of the two things that end the wait: derive rendering a proxy, or derive recording that
+                 -- nothing can draw the file (`no_preview_reason`, 0040) — an MP3 has no preview to protect,
+                 -- and holding it in Standard for one that is never coming would pin it forever.
+                 OR ($7 AND p.derivative_id IS NULL AND a.id IS NOT NULL \
+                     AND a.no_preview_reason IS NULL \
+                     AND NOT EXISTS (SELECT 1 FROM derivatives pv \
+                                     WHERE pv.asset_id = p.asset_id AND pv.role = 'proxy'))) AS pinned, \
                 -- The reason, in the order that decides which one matters. A legal hold outranks everything
                 -- because it is the one that is not negotiable; a pinned collection names itself, so an
                 -- operator reading a plan can go and unpin it; the stored column is the manual note and
@@ -230,6 +250,15 @@ pub async fn candidates(
                      FROM collection_items ci JOIN collections c ON c.id = ci.collection_id \
                      WHERE ci.asset_id = p.asset_id AND c.pin_hot \
                      ORDER BY c.label LIMIT 1), \
+                    -- After the collection: a missing proxy is the one pin that lifts itself, once the
+                    -- worker gets to the asset, so it is the least useful thing to tell an operator who can
+                    -- act on one of the others.
+                    CASE WHEN $7 AND p.derivative_id IS NULL AND a.id IS NOT NULL \
+                              AND a.no_preview_reason IS NULL \
+                              AND NOT EXISTS (SELECT 1 FROM derivatives pv \
+                                              WHERE pv.asset_id = p.asset_id AND pv.role = 'proxy') \
+                         THEN 'no proxy has been rendered yet, so archiving the original would leave ' \
+                              || 'nothing to show until a restore' END, \
                     p.pin_reason \
                 ) AS pin_reason \
          FROM object_placements p \
@@ -256,6 +285,9 @@ pub async fn candidates(
     // The staleness horizon for a connector reference. Passed rather than computed in SQL so it is the same
     // instant the rest of the sweep reasons about, and so a test can move it.
     .bind(now - crate::connector_refs::STALE_AFTER)
+    // Whether this policy's target needs a restore before anything can read it — the only kind of move that
+    // can leave an original with no proxy unviewable. See the pin above.
+    .bind(policy.engine.target_class.requires_restore())
     .fetch_all(&mut *conn)
     .await?;
 
