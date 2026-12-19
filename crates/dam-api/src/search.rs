@@ -276,19 +276,20 @@ pub async fn run(
         dam_db::derivatives::which_have(conn.executor(), &window, &crate::assets::thumb_op_hash())
             .await?;
 
-    let mut items = Vec::with_capacity(window.len());
-    for asset_id in &window {
-        // Per id rather than one `IN` query, because the ranking is the order and a set query returns rows
-        // in whatever order it likes. The window is at most 200 rows.
-        if let Some(found) = assets::detail(conn.executor(), &caller.predicate, *asset_id).await? {
-            let mut summary = crate::assets::summary_with_engagement(&found.summary, &engagement);
-            if with_thumbnails.contains(asset_id) {
+    // One statement for the page, in rank order: `summaries_among` keeps the order of the ids it is given.
+    // It was one `assets::detail` per id, which made a sixty-row page sixty statements.
+    let items: Vec<_> = assets::summaries_among(conn.executor(), &caller.predicate, &window)
+        .await?
+        .iter()
+        .map(|row| {
+            let mut summary = crate::assets::summary_with_engagement(row, &engagement);
+            if with_thumbnails.contains(&row.id) {
                 summary.thumbnail_url =
-                    crate::assets::thumbnail_url(state.delivery.as_deref(), caller, *asset_id);
+                    crate::assets::thumbnail_url(state.delivery.as_deref(), caller, row.id);
             }
-            items.push(summary);
-        }
-    }
+            summary
+        })
+        .collect();
     // A cost guard rather than a behaviour one, and worth saying so before somebody simplifies it away
     // expecting a difference: `nearer_query` refuses to suggest a value that already exists, so a page with
     // results would come back with `None` anyway. What this saves is the lookup — a query per search that
