@@ -11,10 +11,16 @@
 //! silent failure. A worker that quietly skips RAW files produces a library where some assets have thumbnails
 //! and nobody knows why.
 //!
-//! ## The original is read once
+//! ## The original is read once, into a file
 //!
 //! §18.3 budgets the original for two reads — one to hash at ingest, one to derive. All three profiles render
 //! from the single download below rather than fetching per profile, which would be three.
+//!
+//! The download lands in a file, never in memory (`crate::spool`). An original can be a multi-GB master, and
+//! holding it — once for the job, again per tool that wanted a path — is what let one large upload OOM-kill a
+//! worker. The measurement tools, the poster frame, libvips and the C2PA ingredient all read the file. Only the
+//! pure-Rust renderer wants a buffer, and it gets one only for an original small enough to hold
+//! ([`IN_MEMORY_RENDER_LIMIT`]); anything larger goes straight to libvips by path.
 //!
 //! ## The full-fidelity measurement happens here, not at ingest
 //!
@@ -42,14 +48,25 @@
 //! old bytes stay addressable until something reaps them, and no reader is served a rendition it did not ask
 //! for.
 
+use crate::spool::Spool;
 use crate::{Error, Result};
 use dam_core::StorageClass;
 use dam_db::TenantConn;
 use dam_media::derive::Rendition;
 use dam_media::profiles::{self, Profile};
 use dam_store::{BlobStore, Key};
-use std::borrow::Cow;
+use std::path::Path;
 use uuid::Uuid;
+
+/// The largest original decoded in-process by the pure-Rust renderer.
+///
+/// That renderer takes a buffer, so using it means holding the whole original. Below this, that is worth it:
+/// it is the fast path for most of a library, needs no subprocess, and the job holds at most this much. Above
+/// it, libvips renders from the spooled file instead — it streams and shrinks on load, and it already handles
+/// every format the pure-Rust path cannot. A JPEG or PNG this large is a scan or a panorama, rare enough that
+/// the subprocess costs nothing worth measuring, and a buffer the size of a video master is the OOM this
+/// constant exists to rule out.
+const IN_MEMORY_RENDER_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// What derivation produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,9 +176,9 @@ pub async fn asset(
         });
     }
 
-    // One read of the original, for every profile — see the module docs.
+    // One read of the original, for every profile, into a file — see the module docs.
     let original = Key::original(tenant_id, &content_hash)?;
-    let source = store.get(&original, None).await?.into_bytes(&original)?;
+    let spool = Spool::download(store, &original).await?;
 
     // Measured from these bytes before anything is rendered, because rendering may refuse the file and the
     // measurement is worth having either way — a video has dimensions and a duration whether or not this
@@ -170,7 +187,7 @@ pub async fn asset(
     // a video uploaded a moment ago has a real duration to seek into rather than a fallback.
     let mut duration_ms = duration_ms;
     if unmeasured {
-        match measure_and_fill(global, slug, asset_id, &mime, &source).await {
+        match measure_and_fill(global, slug, asset_id, &mime, spool.path()).await {
             Ok(measured) => duration_ms = duration_ms.or(measured.duration_ms),
             // Not fatal. A missing dimension is a worse asset, not a failed upload, and the reason is logged
             // rather than swallowed — which is exactly what the old `.ok()` did wrong.
@@ -187,18 +204,21 @@ pub async fn asset(
     //
     // The full proxy — H.264, loudness, HLS — is still M3.5. This is the poster, which is what a person
     // actually notices.
-    let renderable: Cow<'_, [u8]> = if timed {
-        match poster_of(&mime, duration_ms, &source).await {
-            Ok(frame) => Cow::Owned(frame),
+    let renderable = if timed {
+        match poster_of(&mime, duration_ms, spool.path()).await {
+            Ok(frame) => Source::Memory {
+                bytes: frame,
+                on_disk: None,
+            },
             Err(error) => {
                 // Not fatal, and named: a clip whose frame cannot be extracted is a clip with no thumbnail,
                 // which is what it already had.
                 tracing::warn!(%error, %asset_id, %mime, "could not extract a poster frame");
-                Cow::Borrowed(&source)
+                Source::of(&spool).await?
             }
         }
     } else {
-        Cow::Borrowed(&source)
+        Source::of(&spool).await?
     };
 
     let mut rendered = Vec::new();
@@ -218,6 +238,7 @@ pub async fn asset(
             tenant_id,
             &content_hash,
             &renderable,
+            spool.path(),
             &recipe,
             identity,
         )
@@ -394,7 +415,8 @@ pub async fn conversion(
     }
 
     let original = Key::original(tenant_id, &content_hash)?;
-    let source = store.get(&original, None).await?.into_bytes(&original)?;
+    let spool = Spool::download(store, &original).await?;
+    let source = Source::of(&spool).await?;
 
     let recipe = Recipe {
         rendition: &rendition,
@@ -405,7 +427,16 @@ pub async fn conversion(
         source_mime: &mime,
         source_title: &filename,
     };
-    let output = match render_one(store, tenant_id, &content_hash, &source, &recipe, identity).await
+    let output = match render_one(
+        store,
+        tenant_id,
+        &content_hash,
+        &source,
+        spool.path(),
+        &recipe,
+        identity,
+    )
+    .await
     {
         Ok(output) => output,
         // Unlike [`asset`], an unreadable source *is* this job's failure. There is no placeholder to fall back
@@ -547,7 +578,7 @@ async fn record_derivative_manifest(
 /// obliged to carry.
 fn sign_derivative(
     identity: Option<&dam_media::provenance::SigningIdentity>,
-    source: &[u8],
+    original: &Path,
     rendered: &[u8],
     recipe: &Recipe<'_>,
 ) -> std::result::Result<(Vec<u8>, Option<Vec<u8>>), String> {
@@ -571,10 +602,11 @@ fn sign_derivative(
             claim_generator: dam_media::provenance::claim_generator(),
             provenance: dam_media::provenance::Provenance::DerivedFrom(
                 dam_media::provenance::Parent {
-                    // The original's bytes, which the caller already holds for rendering — so the ingredient
-                    // costs nothing extra here. Reading them again to sign would double the transfer on every
-                    // derivative of every asset.
-                    bytes: source.to_vec(),
+                    // The original, from the file the job already spooled it into for rendering — so the
+                    // ingredient costs no transfer here, and no buffer: c2pa reads it through a file handle.
+                    // The original rather than whatever was rendered, which for a video is a poster frame
+                    // that is not the parent of anything.
+                    content: dam_media::provenance::ParentContent::File(original.to_owned()),
                     format: recipe.source_mime.to_owned(),
                     title: recipe.source_title.to_owned(),
                 },
@@ -605,21 +637,61 @@ struct Recipe<'a> {
     source_title: &'a str,
 }
 
+/// What a recipe is rendered from.
+enum Source<'a> {
+    /// Small enough to decode in-process. `on_disk` is the same bytes as a file when they already are one —
+    /// the spooled original — so the libvips fallback reads that rather than writing a second copy.
+    Memory {
+        bytes: Vec<u8>,
+        on_disk: Option<&'a Path>,
+    },
+    /// Larger than [`IN_MEMORY_RENDER_LIMIT`]. Rendered by libvips from the file, and never read into memory.
+    File(&'a Path),
+}
+
+impl<'a> Source<'a> {
+    /// The spooled original, in memory if it is small enough to be worth decoding there.
+    async fn of(spool: &'a Spool) -> Result<Self> {
+        if spool.size() > IN_MEMORY_RENDER_LIMIT {
+            return Ok(Self::File(spool.path()));
+        }
+        let bytes = tokio::fs::read(spool.path())
+            .await
+            .map_err(|e| Error::Transient(format!("reading the spooled original: {e}")))?;
+        Ok(Self::Memory {
+            bytes,
+            on_disk: Some(spool.path()),
+        })
+    }
+}
+
 /// Renders one recipe and stores it.
 ///
 /// The error is a `String` rather than a `crate::Error` because every failure here is *per profile* and the
 /// caller collects them: a PDF that has no `web-2048` must not stop the thumbnail from being recorded.
+///
+/// `original` is the spooled original, which the signed manifest names as the derivative's parent whatever
+/// `source` is.
 async fn render_one(
     store: &dyn BlobStore,
     tenant_id: Uuid,
     content_hash: &str,
-    source: &[u8],
+    source: &Source<'_>,
+    original: &Path,
     recipe: &Recipe<'_>,
     identity: Option<&dam_media::provenance::SigningIdentity>,
 ) -> std::result::Result<Output, Refusal> {
     let started = std::time::Instant::now();
 
-    let bytes = match dam_media::derive::render(source, recipe.rendition) {
+    let in_memory = match source {
+        Source::Memory { bytes, .. } => {
+            dam_media::derive::render(bytes, recipe.rendition).map_err(|e| e.to_string())
+        }
+        Source::File(_) => Err(format!(
+            "not tried: the original is larger than {IN_MEMORY_RENDER_LIMIT} bytes"
+        )),
+    };
+    let bytes = match in_memory {
         Ok(bytes) => bytes,
         Err(pure_rust) => {
             // The libvips fallback. Reached for camera RAW, PSD, PDF and HEIF — the formats §18.2 puts behind
@@ -662,7 +734,7 @@ async fn render_one(
     // Failure to sign is **not** failure to render. A missing signing identity is the ordinary case, and a
     // signing error is an operator problem with a certificate — neither is a reason to have no thumbnail.
     // `provenance_gaps` is the view that reports the difference afterwards.
-    let (bytes, manifest) = match sign_derivative(identity, source, &bytes, recipe) {
+    let (bytes, manifest) = match sign_derivative(identity, original, &bytes, recipe) {
         Ok(signed) => signed,
         Err(reason) => {
             tracing::warn!(%reason, profile = recipe.op_hash, "derivative signed with no credentials");
@@ -694,14 +766,12 @@ async fn render_one(
     })
 }
 
-/// The libvips path: source to a temp file, render, read back.
-///
 /// One frame of a video, as bytes the image renditions can render.
 ///
 /// Separate from the measurement so a clip whose duration is unknown still gets a poster: the seek falls back
 /// to one second in, which is inside the shot for anything longer than that and harmless for anything shorter
 /// — ffmpeg lands on the last frame rather than failing.
-async fn poster_of(mime: &str, duration_ms: Option<i64>, source: &[u8]) -> Result<Vec<u8>> {
+async fn poster_of(mime: &str, duration_ms: Option<i64>, original: &Path) -> Result<Vec<u8>> {
     if !mime.starts_with("video/") {
         // Audio has no frame to take. A waveform would be a picture of the file rather than of the recording,
         // and inventing one is worse than leaving the tile blank.
@@ -711,19 +781,14 @@ async fn poster_of(mime: &str, duration_ms: Option<i64>, source: &[u8]) -> Resul
     }
     let tools = dam_media::avprobe::AvToolchain::discover()
         .map_err(|e| Error::Permanent(format!("ffmpeg is not on PATH: {e}")))?;
-    let dir = tempfile::tempdir().map_err(|e| Error::Permanent(format!("temp dir: {e}")))?;
-    let path = dir.path().join("clip");
-    tokio::fs::write(&path, source)
-        .await
-        .map_err(|e| Error::Permanent(format!("writing the clip: {e}")))?;
-    dam_media::video::poster_frame(&tools, &path, duration_ms)
+    dam_media::video::poster_frame(&tools, original, duration_ms)
         .await
         .map_err(|e| Error::Permanent(format!("poster frame: {e}")))
 }
 
 /// Fills in the dimensions, duration and page count finalisation could not measure.
 ///
-/// Writes the bytes to a temporary file because both tools work on paths — which is the same reason the vips
+/// From the spooled original's path, because both tools work on paths — which is the same reason the vips
 /// render path does, and the same containment §16 asks for.
 ///
 /// Timed media goes to `ffprobe` and stills to `vipsheader`, decided by the *sniffed* mime rather than by the
@@ -734,19 +799,13 @@ async fn measure_and_fill(
     slug: &dam_core::TenantSlug,
     asset_id: Uuid,
     mime: &str,
-    source: &[u8],
+    path: &Path,
 ) -> Result<Measured> {
-    let dir = tempfile::tempdir().map_err(|e| Error::Permanent(format!("temp dir: {e}")))?;
-    let path = dir.path().join("original");
-    tokio::fs::write(&path, source)
-        .await
-        .map_err(|e| Error::Permanent(format!("writing the original: {e}")))?;
-
     let timed = mime.starts_with("video/") || mime.starts_with("audio/");
     let measured = if timed {
         let tools = dam_media::avprobe::AvToolchain::discover()
             .map_err(|e| Error::Permanent(format!("ffprobe is not on PATH: {e}")))?;
-        let probe = dam_media::avprobe::probe(&tools, &path)
+        let probe = dam_media::avprobe::probe(&tools, path)
             .await
             .map_err(|e| Error::Permanent(format!("ffprobe: {e}")))?;
         Measured {
@@ -760,7 +819,7 @@ async fn measure_and_fill(
     } else {
         let tools = dam_media::vips::Toolchain::discover()
             .map_err(|e| Error::Permanent(format!("libvips is not on PATH: {e}")))?;
-        let probe = dam_media::vips::probe(&tools, &path)
+        let probe = dam_media::vips::probe(&tools, path)
             .await
             .map_err(|e| Error::Permanent(format!("vipsheader: {e}")))?;
         // vips reports *stored* dimensions and rotates at render time, so the axes swap here for exactly the
@@ -821,8 +880,10 @@ enum VipsFailure {
     Failed(String),
 }
 
+/// The libvips path: render from the source's file, writing one first only for bytes that are not already one,
+/// and read the rendition back.
 async fn render_via_vips(
-    source: &[u8],
+    source: &Source<'_>,
     recipe: &Recipe<'_>,
 ) -> std::result::Result<Vec<u8>, VipsFailure> {
     let tools = dam_media::vips::Toolchain::discover().map_err(|e| {
@@ -834,13 +895,26 @@ async fn render_via_vips(
     })?;
 
     let dir = tempfile::tempdir().map_err(|e| VipsFailure::Failed(format!("temp dir: {e}")))?;
-    let input = dir.path().join("source");
     let output = dir
         .path()
         .join(format!("out.{}", recipe.rendition.format.extension()));
-    tokio::fs::write(&input, source)
-        .await
-        .map_err(|e| VipsFailure::Failed(format!("writing the source: {e}")))?;
+    let input = match source {
+        Source::File(path)
+        | Source::Memory {
+            on_disk: Some(path),
+            ..
+        } => path.to_path_buf(),
+        Source::Memory {
+            bytes,
+            on_disk: None,
+        } => {
+            let input = dir.path().join("source");
+            tokio::fs::write(&input, bytes)
+                .await
+                .map_err(|e| VipsFailure::Failed(format!("writing the source: {e}")))?;
+            input
+        }
+    };
 
     dam_media::vips::render(
         &tools,

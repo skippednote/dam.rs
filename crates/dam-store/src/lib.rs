@@ -55,6 +55,14 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dam_core::{LatencyClass, RestoreState, RestoreTier, StorageClass};
 use std::time::Duration;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+/// The most of one object [`BlobStore::download`]'s default implementation holds at a time.
+///
+/// The same window ingest hashes in (`dam_media::ingest::Policy::read_chunk_bytes`), for the same reason: large
+/// enough that a multi-GB master is a few hundred requests rather than tens of thousands, small enough that four
+/// concurrent jobs on one worker hold tens of megabytes between them rather than four masters.
+pub const DOWNLOAD_WINDOW: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -162,6 +170,28 @@ impl GetOutcome {
     pub fn into_bytes(self, key: &Key) -> Result<Bytes> {
         match self {
             Self::Bytes(b) => Ok(b),
+            Self::NotAvailable(t) => Err(Error::NotRestored {
+                key: key.as_str().to_owned(),
+                class: t.class,
+            }),
+        }
+    }
+}
+
+/// What a [`BlobStore::download`] produced. The counterpart of [`GetOutcome`] for a read that lands in a sink
+/// rather than in memory, with the cold case a variant for the same reason.
+#[derive(Debug)]
+pub enum Downloaded {
+    /// How many bytes were written to the sink.
+    Written(u64),
+    NotAvailable(RestoreTicket),
+}
+
+impl Downloaded {
+    /// The byte count, or an error for the cold case — [`GetOutcome::into_bytes`] for a download.
+    pub fn into_written(self, key: &Key) -> Result<u64> {
+        match self {
+            Self::Written(bytes) => Ok(bytes),
             Self::NotAvailable(t) => Err(Error::NotRestored {
                 key: key.as_str().to_owned(),
                 class: t.class,
@@ -331,6 +361,72 @@ pub trait BlobStore: Send + Sync {
 
     async fn get(&self, key: &Key, range: Option<ByteRange>) -> Result<GetOutcome>;
 
+    /// Copies a whole object into `sink`, holding at most a window of it in memory at once.
+    ///
+    /// `get` returns the body as one buffer, which is right for a proxy and fatal for an original. Uploads are
+    /// accepted up to 5 TiB, and the worker used to read each original whole through `get` three times — to
+    /// scan it, to verify its credentials and to derive from it — so one large video master was enough to
+    /// OOM-kill a worker and strand every other job it had claimed. Every whole-object read of an original
+    /// goes through here instead, into a file the caller owns.
+    ///
+    /// The default walks the object in ranged reads of [`DOWNLOAD_WINDOW`], so a driver gets bounded memory
+    /// without implementing anything. A driver whose wire protocol already streams overrides it to stream one
+    /// response rather than issue a request per window. The cold case is checked up front from `head`, so an
+    /// archived object costs no data-plane request to refuse.
+    async fn download(
+        &self,
+        key: &Key,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<Downloaded> {
+        let state = self.head(key).await?;
+        if !state.is_readable() {
+            return Ok(Downloaded::NotAvailable(RestoreTicket {
+                class: state.storage_class,
+                state: state.restore_state,
+                tier: None,
+                eta: None,
+                expires_at: state.restore_expires_at,
+            }));
+        }
+
+        // A driver that cannot serve a range can only hand the object over whole. Said rather than hidden: it
+        // is the one way through here that is not bounded, and every driver in this crate claims ranges.
+        if !self.capabilities().ranged_get {
+            return match self.get(key, None).await? {
+                GetOutcome::Bytes(body) => {
+                    write_to(key, sink, &body).await?;
+                    finish(key, sink).await?;
+                    Ok(Downloaded::Written(body.len() as u64))
+                }
+                GetOutcome::NotAvailable(ticket) => Ok(Downloaded::NotAvailable(ticket)),
+            };
+        }
+
+        let mut written = 0u64;
+        while written < state.size {
+            let end = (written + DOWNLOAD_WINDOW).min(state.size) - 1;
+            let chunk = match self
+                .get(key, Some(ByteRange::new(written, Some(end))))
+                .await?
+            {
+                GetOutcome::Bytes(chunk) => chunk,
+                GetOutcome::NotAvailable(ticket) => return Ok(Downloaded::NotAvailable(ticket)),
+            };
+            if chunk.is_empty() {
+                // A backend that answers a legal range with nothing would otherwise spin here forever, and a
+                // file shorter than the object would be silently wrong — the same guard ingest's hasher has.
+                return Err(Error::Backend(format!(
+                    "{key}: empty response for bytes={written}-{end} of {}",
+                    state.size
+                )));
+            }
+            write_to(key, sink, &chunk).await?;
+            written += chunk.len() as u64;
+        }
+        finish(key, sink).await?;
+        Ok(Downloaded::Written(written))
+    }
+
     async fn head(&self, key: &Key) -> Result<ObjectState>;
 
     async fn delete(&self, key: &Key) -> Result<()>;
@@ -402,4 +498,22 @@ pub trait BlobStore: Send + Sync {
     async fn presign_get(&self, key: &Key, ttl: Duration) -> Result<String>;
 
     async fn presign_put(&self, key: &Key, ttl: Duration) -> Result<String>;
+}
+
+/// Writes one piece of a download. A failure here is the *local* side — usually a full disk — and says so,
+/// because "storage backend" would send whoever reads the log to the wrong machine.
+async fn write_to(
+    key: &Key,
+    sink: &mut (dyn AsyncWrite + Send + Unpin),
+    bytes: &[u8],
+) -> Result<()> {
+    sink.write_all(bytes)
+        .await
+        .map_err(|e| Error::Backend(format!("writing {key} to the local sink: {e}")))
+}
+
+async fn finish(key: &Key, sink: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+    sink.flush()
+        .await
+        .map_err(|e| Error::Backend(format!("flushing {key} to the local sink: {e}")))
 }

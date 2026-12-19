@@ -226,7 +226,7 @@ fn a_derivative_chains_to_its_parent_rather_than_starting_fresh() {
         provenance::Claim {
             claim_generator: provenance::claim_generator(),
             provenance: provenance::Provenance::DerivedFrom(provenance::Parent {
-                bytes: original.clone(),
+                content: provenance::ParentContent::Bytes(original.clone()),
                 format: "image/jpeg".to_owned(),
                 title: "original.jpg".to_owned(),
             }),
@@ -260,7 +260,7 @@ fn a_derivative_of_an_uncredentialed_original_still_records_what_we_did() {
         provenance::Claim {
             claim_generator: provenance::claim_generator(),
             provenance: provenance::Provenance::DerivedFrom(provenance::Parent {
-                bytes: plain_jpeg(64, 64),
+                content: provenance::ParentContent::Bytes(plain_jpeg(64, 64)),
                 format: "image/jpeg".to_owned(),
                 title: "plain.jpg".to_owned(),
             }),
@@ -311,7 +311,7 @@ fn every_chain_begins_with_a_creating_or_opening_action() {
     for provenance_kind in [
         provenance::Provenance::Created(provenance::Origin::DigitalCapture),
         provenance::Provenance::DerivedFrom(provenance::Parent {
-            bytes: plain_jpeg(64, 64),
+            content: provenance::ParentContent::Bytes(plain_jpeg(64, 64)),
             format: "image/jpeg".to_owned(),
             title: "parent.jpg".to_owned(),
         }),
@@ -376,5 +376,68 @@ fn an_ai_generated_original_is_marked_as_such_in_the_manifest() {
             .any(|t| t.contains("trainedAlgorithmicMedia")),
         "the synthetic-content mark must be present and machine-readable: got {:?}",
         outcome.source_types
+    );
+}
+
+// ─── reading from a file, which is how the worker reads an original ─────────
+
+/// The worker verifies an original from the file it spooled it into rather than from memory, because an
+/// original can be a video master too large to hold. The two routes must give the same answer — including the
+/// detached manifest, which is read through a second pass over the same stream — or moving to the file would
+/// quietly change what an upload's provenance record says.
+#[test]
+fn verifying_a_file_agrees_with_verifying_the_same_bytes_in_memory() {
+    let original = credentialed_jpeg();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("original");
+    std::fs::write(&path, &original).expect("write");
+
+    let from_memory = provenance::verify("image/jpeg", &original).expect("verify bytes");
+    let from_file = provenance::verify_file("image/jpeg", &path).expect("verify file");
+
+    assert_eq!(from_file.state, from_memory.state);
+    assert_eq!(from_file.signer_cn, from_memory.signer_cn);
+    assert_eq!(from_file.claim_generator, from_memory.claim_generator);
+    assert!(
+        from_file.manifest.is_some(),
+        "the manifest must still be detached when the source is a file"
+    );
+    assert_eq!(from_file.manifest, from_memory.manifest);
+
+    // And an uncredentialed file is `none`, not an error, exactly as in memory.
+    std::fs::write(&path, plain_jpeg(8, 8)).expect("write plain");
+    let plain = provenance::verify_file("image/jpeg", &path).expect("verify plain file");
+    assert_eq!(plain.state, ProvenanceState::None);
+}
+
+/// A derivative of an original too large to hold is signed with the original read from its file. The chain
+/// must come out the same as from a buffer: one ingredient, the original.
+#[test]
+fn a_parent_read_from_a_file_still_chains() {
+    let original = credentialed_jpeg();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("original");
+    std::fs::write(&path, &original).expect("write");
+
+    let signed = provenance::sign(
+        &dev_identity(),
+        &plain_jpeg(32, 24),
+        "image/jpeg",
+        provenance::Claim {
+            claim_generator: provenance::claim_generator(),
+            provenance: provenance::Provenance::DerivedFrom(provenance::Parent {
+                content: provenance::ParentContent::File(path),
+                format: "image/jpeg".to_owned(),
+                title: "original.jpg".to_owned(),
+            }),
+            actions: vec![provenance::Action::resized(32, 24)],
+        },
+    )
+    .expect("sign derivative");
+
+    let outcome = provenance::verify("image/jpeg", &signed.bytes).expect("verify");
+    assert_eq!(
+        outcome.ingredient_count, 1,
+        "the original read from a file must still be recorded as the ingredient"
     );
 }

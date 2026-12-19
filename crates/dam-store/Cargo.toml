@@ -22,7 +22,8 @@ blake3 = { workspace = true }
 flate2 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
-tokio = { workspace = true }
+# `io-util` for the download sink (`BlobStore::download`).
+tokio = { workspace = true, features = ["io-util"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }

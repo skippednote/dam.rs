@@ -17,8 +17,8 @@
 //! Hence the explicit declaration rather than a probe.
 
 use crate::{
-    BatchHandle, BlobStore, ByteRange, Capabilities, Error, GetOutcome, InventoryEntry, Key,
-    ObjectState, Placement, RestoreTicket, Result, inventory,
+    BatchHandle, BlobStore, ByteRange, Capabilities, Downloaded, Error, GetOutcome, InventoryEntry,
+    Key, ObjectState, Placement, RestoreTicket, Result, inventory,
 };
 use async_trait::async_trait;
 use aws_sdk_s3::{
@@ -38,6 +38,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dam_core::{LatencyClass, RestoreState, RestoreTier, StorageClass};
 use std::time::Duration;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// Retries per operation, including the first attempt.
 ///
@@ -839,6 +840,18 @@ impl S3Store {
         aws_sdk_s3::types::StorageClass::from(class.as_s3())
     }
 
+    /// The ticket for an object a read found archived, from its `HEAD`.
+    async fn cold_ticket(&self, key: &Key) -> Result<RestoreTicket> {
+        let state = self.head(key).await?;
+        Ok(RestoreTicket {
+            class: state.storage_class,
+            state: state.restore_state,
+            tier: None,
+            eta: None,
+            expires_at: state.restore_expires_at,
+        })
+    }
+
     fn from_sdk_class(class: Option<&aws_sdk_s3::types::StorageClass>) -> StorageClass {
         // S3 omits the header for STANDARD, so absent means Standard rather than unknown.
         class
@@ -932,19 +945,59 @@ impl BlobStore for S3Store {
                 // shape it does from every other driver.
                 match self.map_err(key, &e) {
                     Error::NotRestored { .. } => {
-                        let state = self.head(key).await?;
-                        Ok(GetOutcome::NotAvailable(RestoreTicket {
-                            class: state.storage_class,
-                            state: state.restore_state,
-                            tier: None,
-                            eta: None,
-                            expires_at: state.restore_expires_at,
-                        }))
+                        Ok(GetOutcome::NotAvailable(self.cold_ticket(key).await?))
                     }
                     other => Err(other),
                 }
             }
         }
+    }
+
+    /// One `GET`, streamed into the sink as the body arrives.
+    ///
+    /// Overrides the windowed default because S3 already streams a response: one request whose body is
+    /// written a frame at a time holds no more than the default does, and costs one round trip instead of one
+    /// per window. Never `collect()` here — that is the whole-object buffer this method exists to avoid.
+    async fn download(
+        &self,
+        key: &Key,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<Downloaded> {
+        let out = match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key.as_str())
+            .send()
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => {
+                return match self.map_err(key, &e) {
+                    Error::NotRestored { .. } => {
+                        Ok(Downloaded::NotAvailable(self.cold_ticket(key).await?))
+                    }
+                    other => Err(other),
+                };
+            }
+        };
+
+        let mut body = out.body;
+        let mut written = 0u64;
+        while let Some(frame) = body
+            .try_next()
+            .await
+            .map_err(|e| Error::Backend(format!("reading body: {e}")))?
+        {
+            sink.write_all(&frame)
+                .await
+                .map_err(|e| Error::Backend(format!("writing {key} to the local sink: {e}")))?;
+            written += frame.len() as u64;
+        }
+        sink.flush()
+            .await
+            .map_err(|e| Error::Backend(format!("flushing {key} to the local sink: {e}")))?;
+        Ok(Downloaded::Written(written))
     }
 
     async fn head(&self, key: &Key) -> Result<ObjectState> {

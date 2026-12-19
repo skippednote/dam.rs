@@ -22,7 +22,9 @@
 // useful outcome. Nothing outside this module gets the same allowance.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use crate::{BlobStore, ByteRange, Capabilities, Error, GetOutcome, Key};
+use crate::{
+    BlobStore, ByteRange, Capabilities, DOWNLOAD_WINDOW, Downloaded, Error, GetOutcome, Key,
+};
 use bytes::Bytes;
 use dam_core::{RestoreState, RestoreTier, StorageClass};
 use std::{fmt, time::Duration};
@@ -90,6 +92,7 @@ pub async fn run<S: BlobStore>(store: &S) -> Report {
     let caps = store.capabilities();
 
     data_plane(store, &mut r).await;
+    streamed_download(store, &mut r).await;
     server_side_copy(store, &mut r).await;
     ranged_get(store, caps, &mut r).await;
     presigning(store, caps, &mut r).await;
@@ -98,6 +101,74 @@ pub async fn run<S: BlobStore>(store: &S) -> Report {
     restore_lifecycle(store, caps, &mut r).await;
     bulk_restore_lifecycle(store, caps, &mut r).await;
     r
+}
+
+// ─── streamed download: every driver must pass this ────────────────────────
+
+/// `download` is how the worker reads an original, so it has to produce exactly the bytes `get` would —
+/// across a window boundary, where a driver that walks the object in ranges can drop or repeat one, and for
+/// an empty object, where it has nothing to walk.
+async fn streamed_download<S: BlobStore>(store: &S, r: &mut Report) {
+    let t = ns();
+    let key = Key::original(t, &digest(9)).expect("key");
+    // Past one window, and not a multiple of it, so both the boundary and a short final window are crossed.
+    let body: Bytes = (0..DOWNLOAD_WINDOW + 4099)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<u8>>()
+        .into();
+    store
+        .put(&key, body.clone(), StorageClass::Standard)
+        .await
+        .expect("put");
+
+    let mut sink = Vec::new();
+    let written = store
+        .download(&key, &mut sink)
+        .await
+        .expect("download")
+        .into_written(&key)
+        .expect("a Standard-class object must download");
+    assert_eq!(
+        written,
+        body.len() as u64,
+        "download reported the wrong size"
+    );
+    assert!(
+        sink == body,
+        "download corrupted the body across a window boundary"
+    );
+    r.pass("download across a window boundary");
+
+    let empty = Key::original(t, &digest(10)).expect("key");
+    store
+        .put(&empty, Bytes::new(), StorageClass::Standard)
+        .await
+        .expect("empty put");
+    let mut sink = Vec::new();
+    assert!(
+        matches!(
+            store
+                .download(&empty, &mut sink)
+                .await
+                .expect("download empty"),
+            Downloaded::Written(0)
+        ) && sink.is_empty(),
+        "a zero-byte object downloads as zero bytes"
+    );
+    r.pass("download of a zero-byte object");
+
+    let missing = Key::original(t, &digest(11)).expect("key");
+    assert!(
+        matches!(
+            store.download(&missing, &mut Vec::new()).await,
+            Err(Error::NotFound(_))
+        ),
+        "download of a missing key is NotFound"
+    );
+    r.pass("download of a missing key is NotFound");
+
+    let _ = store.delete(&key).await;
+    let _ = store.delete(&empty).await;
 }
 
 // ─── server-side copy: every driver must pass this ─────────────────────────
@@ -490,6 +561,17 @@ async fn restore_lifecycle<S: BlobStore>(store: &S, caps: Capabilities, r: &mut 
             GetOutcome::NotAvailable(_)
         ),
         "an in-progress restore must not yield bytes"
+    );
+    let mut sink = Vec::new();
+    assert!(
+        matches!(
+            store
+                .download(&key, &mut sink)
+                .await
+                .expect("download during restore"),
+            Downloaded::NotAvailable(_)
+        ) && sink.is_empty(),
+        "an in-progress restore must not download bytes either"
     );
     r.pass("in-progress restore does not yield bytes");
 

@@ -39,7 +39,7 @@ use dam_core::config::Environment;
 // Not a local enum. `dam_core::rights::ProvenanceState` already carries these four states and is the
 // wire vocabulary; a second definition here would be exactly the drift dam-core exists to prevent.
 pub use dam_core::rights::ProvenanceState;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 use std::sync::{Arc, LazyLock};
 
 /// The verification and signing context, built once and shared.
@@ -138,8 +138,23 @@ impl Verification {
 /// read at all — those are different, and conflating them would report "no credentials" for a file
 /// nobody managed to parse.
 pub fn verify(format: &str, bytes: &[u8]) -> Result<Verification> {
-    match Reader::from_shared_context(&CONTEXT).with_stream(format, Cursor::new(bytes)) {
-        Ok(reader) => Ok(from_reader(&reader, bytes, format)),
+    verify_stream(format, &mut Cursor::new(bytes))
+}
+
+/// [`verify`], reading the file at `path` rather than a buffer.
+///
+/// What the worker uses for an original. Verification needs the whole object — a manifest's JUMBF box can
+/// sit anywhere — and an original can be a multi-GB video master, so it is read from the file the job spooled
+/// it into rather than held in memory. Synchronous, like everything c2pa does: run it off the async runtime.
+pub fn verify_file(format: &str, path: &std::path::Path) -> Result<Verification> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| Error::Unreadable(format!("opening {}: {error}", path.display())))?;
+    verify_stream(format, &mut file)
+}
+
+fn verify_stream<R: Read + Seek + Send>(format: &str, stream: &mut R) -> Result<Verification> {
+    match Reader::from_shared_context(&CONTEXT).with_stream(format, &mut *stream) {
+        Ok(reader) => Ok(from_reader(&reader, stream, format)),
         Err(c2pa::Error::JumbfNotFound) => Ok(Verification::absent()),
         Err(error) => Err(Error::Unreadable(format!("from a {format}: {error}"))),
     }
@@ -154,10 +169,14 @@ pub fn verify_detached(format: &str, asset: &[u8], manifest: &[u8]) -> Result<Ve
     let reader = Reader::from_shared_context(&CONTEXT)
         .with_manifest_data_and_stream(manifest, format, Cursor::new(asset))
         .map_err(|error| Error::Unreadable(format!("reattaching a manifest: {error}")))?;
-    Ok(from_reader(&reader, asset, format))
+    Ok(from_reader(&reader, &mut Cursor::new(asset), format))
 }
 
-fn from_reader(reader: &Reader, bytes: &[u8], format: &str) -> Verification {
+fn from_reader<R: Read + Seek + Send>(
+    reader: &Reader,
+    asset: &mut R,
+    format: &str,
+) -> Verification {
     let state = match reader.validation_state() {
         // See the table in the module docs. `Valid` is *not* our `valid`.
         ValidationState::Trusted => ProvenanceState::Valid,
@@ -208,7 +227,7 @@ fn from_reader(reader: &Reader, bytes: &[u8], format: &str) -> Verification {
         state,
         // Re-extracted rather than taken from the reader's own copy, so the bytes stored are the ones
         // that were actually in the file.
-        manifest: detach(bytes, format),
+        manifest: detach(asset, format),
         signer_cn,
         claim_generator,
         spec_version: reader
@@ -230,13 +249,16 @@ fn from_reader(reader: &Reader, bytes: &[u8], format: &str) -> Verification {
 /// and there is nothing to be gained from re-serialising it: what has to be stored is the byte sequence
 /// that was actually in the file, or a later re-validation would be checking our round trip rather than
 /// the customer's evidence.
-fn detach(bytes: &[u8], format: &str) -> Option<Vec<u8>> {
+fn detach<R: Read + Seek + Send>(asset: &mut R, format: &str) -> Option<Vec<u8>> {
     // Through a throwaway builder, which is the only public non-deprecated route to an ingredient's
     // raw manifest data — `Reader` exposes the parsed manifest and never the bytes. Nothing is signed;
     // the builder is a means of reading, discarded immediately.
+    //
+    // Rewound first: the same stream has just been read through by the `Reader`.
+    asset.rewind().ok()?;
     let mut builder = Builder::from_shared_context(&CONTEXT);
     builder
-        .add_ingredient_from_stream("{}", format, &mut Cursor::new(bytes))
+        .add_ingredient_from_stream("{}", format, asset)
         .ok()
         .and_then(|ingredient| ingredient.manifest_data().map(|data| data.to_vec()))
 }
@@ -434,9 +456,20 @@ impl Action {
 /// the thing it refers to — a title alone would be an unverifiable assertion.
 #[derive(Debug, Clone)]
 pub struct Parent {
-    pub bytes: Vec<u8>,
+    pub content: ParentContent,
     pub format: String,
     pub title: String,
+}
+
+/// Where a [`Parent`]'s bytes are.
+///
+/// A file as well as a buffer because the parent can be an original too large to hold: the worker renders
+/// those through libvips straight from the file it spooled them into, and signing their derivatives must not
+/// be the step that reads them into memory after all.
+#[derive(Debug, Clone)]
+pub enum ParentContent {
+    Bytes(Vec<u8>),
+    File(std::path::PathBuf),
 }
 
 /// Where a file being signed came from.
@@ -511,13 +544,23 @@ pub fn sign(
                 "relationship": "parentOf",
             })
             .to_string();
-            builder
-                .add_ingredient_from_stream(
+            let added = match &parent.content {
+                ParentContent::Bytes(bytes) => builder.add_ingredient_from_stream(
                     ingredient,
                     &parent.format,
-                    &mut Cursor::new(parent.bytes.clone()),
-                )
-                .map_err(|e| Error::Unreadable(format!("the parent asset: {e}")))?;
+                    &mut Cursor::new(bytes.as_slice()),
+                ),
+                ParentContent::File(path) => {
+                    let mut file = std::fs::File::open(path).map_err(|e| {
+                        Error::Unreadable(format!(
+                            "opening the parent asset {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    builder.add_ingredient_from_stream(ingredient, &parent.format, &mut file)
+                }
+            };
+            added.map_err(|e| Error::Unreadable(format!("the parent asset: {e}")))?;
             builder.set_intent(c2pa::BuilderIntent::Edit);
         }
     }

@@ -39,6 +39,7 @@
 //! key. Two *assets* still exist — they have different filenames, metadata and rights — and they share one
 //! object. That is D1, and it means the copy below is sometimes a no-op the store performs anyway.
 
+use crate::spool::Spool;
 use crate::{Error, Result};
 use dam_core::StorageClass;
 use dam_db::TenantConn;
@@ -140,6 +141,10 @@ pub async fn upload(
     // content-addressed key, staging is gone, and re-promoting is impossible — so this resumes from the digest
     // instead. Without it the retry failed permanently at "staging object not found" on an upload whose bytes
     // were safely stored the whole time, which is exactly what happened the first time this ran for real.
+    //
+    // `staged` is the copy the scan made, kept for the credential check below so a scanned upload is
+    // downloaded once rather than twice.
+    let mut staged = None;
     let promoted = match declared.content_hash.as_deref() {
         Some(hash) => Promoted::already(tenant_id, hash, store).await?,
         None => {
@@ -150,7 +155,7 @@ pub async fn upload(
             // Skipped for the already-promoted branch above: those bytes were scanned by the attempt that
             // promoted them, and re-reading a 200 GB master to re-scan it on every retry would make a
             // transient failure expensive.
-            scan(store, &staging, upload_id, scanner).await?;
+            staged = scan(store, &staging, upload_id, scanner).await?;
 
             let finished = dam_media::ingest::finalize(
                 store,
@@ -263,32 +268,6 @@ pub async fn upload(
     .execute(conn.executor())
     .await
     .map_err(dam_db::Error::from)?;
-
-    // Content credentials, read before anything transforms the bytes (D13, G1).
-    //
-    // On the *original*, and on the whole object rather than the header window: a C2PA manifest lives in a
-    // JUMBF box whose position depends on the format, and reading a prefix would report `absent` for a
-    // perfectly good credential sitting past it — which is the worst available answer, because absence is
-    // indistinguishable from "we did not look".
-    //
-    // Recorded whatever the verdict, including `invalid`. D13 prohibits stripping and a broken chain is the
-    // customer's evidence of what broke; discarding it would destroy the only artefact that says so.
-    if let Err(error) = record_provenance(
-        global,
-        store,
-        slug,
-        tenant_id,
-        asset_id,
-        &promoted.mime,
-        &original,
-    )
-    .await
-    {
-        // Logged, not fatal. A credential we could not read is a fact about the file, and refusing the upload
-        // over it would make every malformed manifest in the world a reason a photograph cannot be filed.
-        // `provenance_gaps` is the view that finds these afterwards.
-        tracing::warn!(%error, %asset_id, "could not record content credentials");
-    }
 
     // Everything the file says about itself, kept whether or not this tenant maps any of it.
     //
@@ -464,6 +443,8 @@ pub async fn upload(
         asset_id,
         &promoted.mime,
         &original,
+        size,
+        staged,
     )
     .await
     {
@@ -522,6 +503,12 @@ async fn default_pool(global: &sqlx::PgPool, tenant_id: Uuid) -> Result<Uuid> {
 /// Deep Archive, so a credential that lived only inside the original's bytes would become unverifiable the
 /// moment the original was archived — and "unverifiable because we filed it somewhere slow" is not a
 /// provenance story anybody can use.
+///
+/// Verification reads the whole object, so it reads it from a file. `staged` is the copy the virus scan already
+/// made of the staging object, which holds the same bytes the original was promoted from; without one (no
+/// scanner, an object over the scan ceiling, or a resumed promotion) the original is spooled here. Either way
+/// the object is never held in memory — c2pa reads the file through a seekable handle.
+#[allow(clippy::too_many_arguments)]
 async fn record_provenance(
     global: &sqlx::PgPool,
     store: &dyn ResumableStore,
@@ -530,21 +517,29 @@ async fn record_provenance(
     asset_id: Uuid,
     mime: &str,
     original: &dam_store::Key,
+    size: u64,
+    staged: Option<Spool>,
 ) -> Result<()> {
-    let bytes = match store.get(original, None).await? {
-        dam_store::GetOutcome::Bytes(bytes) => bytes,
-        // Freshly promoted, so this is unreachable rather than a case to handle — but reading it as "no
-        // credential" would record an absence that was never checked.
-        dam_store::GetOutcome::NotAvailable(ticket) => {
-            return Err(Error::Transient(format!(
-                "cannot read the original to verify credentials: it is {}",
-                ticket.class
-            )));
-        }
+    // The staged copy is used only when it is the size of what was promoted. It always should be — the
+    // session is completed and nothing appends to it — but a mismatch would mean verifying one file and
+    // recording the answer against another, and a second download is the cheap way never to find out.
+    let spool = match staged {
+        Some(spool) if spool.size() == size => spool,
+        _ => Spool::download(store, original).await?,
     };
 
-    let verified = dam_media::provenance::verify(mime, &bytes)
-        .map_err(|error| Error::Permanent(format!("verifying content credentials: {error}")))?;
+    // Synchronous and file-bound, so off the runtime: a credential check over a large master would otherwise
+    // stall every other job and request sharing this worker thread.
+    let path = spool.path().to_owned();
+    let format = mime.to_owned();
+    let verified =
+        tokio::task::spawn_blocking(move || dam_media::provenance::verify_file(&format, &path))
+            .await
+            .map_err(|error| {
+                Error::Transient(format!("the credential check did not finish: {error}"))
+            })?
+            .map_err(|error| Error::Permanent(format!("verifying content credentials: {error}")))?;
+    drop(spool);
 
     // Nothing to record and nothing to store. `provenance_state` already defaults to `none`, and writing a
     // row saying "there was no manifest" for every ordinary photograph would bury the interesting rows.
@@ -631,45 +626,47 @@ fn content_hash_of(original: &dam_store::Key) -> String {
 /// machine to accept an upload would make the dev stack a three-container affair — but it means a deployment
 /// that never sets it never scans anything, which is why `docker/DEPLOY.md` lists it as required rather than
 /// optional.
+///
+/// The size comes from `HEAD` first, and an object over the scanner's ceiling is accepted unscanned without a
+/// byte of it being downloaded. Anything else is spooled to disk and streamed to `clamd` from the file, so the
+/// worker holds one chunk of it rather than all of it. The spool is returned for the credential check, which
+/// needs the same bytes.
 async fn scan(
     store: &dyn ResumableStore,
     staging: &dam_store::Key,
     upload_id: &str,
     scanner: Option<&dam_media::antivirus::Scanner>,
-) -> Result<()> {
+) -> Result<Option<Spool>> {
     let Some(scanner) = scanner else {
-        return Ok(());
-    };
-    let bytes = match store.get(staging, None).await? {
-        dam_store::GetOutcome::Bytes(bytes) => bytes,
-        // A staged object is minutes old and in the hot pool by construction, so this is unreachable rather
-        // than a case to handle — but reading it as "nothing to scan" would be a bypass.
-        dam_store::GetOutcome::NotAvailable(ticket) => {
-            return Err(Error::Transient(format!(
-                "upload {upload_id} cannot be scanned: staging object is {}",
-                ticket.class
-            )));
-        }
+        return Ok(None);
     };
 
-    match scanner.scan(&bytes).await {
-        Ok(dam_media::antivirus::Verdict::Clean) => Ok(()),
+    let size = store.head(staging).await?.size;
+    if let Some(dam_media::antivirus::Verdict::TooLarge { bytes, limit }) = scanner.too_large(size)
+    {
+        accepted_unscanned(upload_id, bytes, limit);
+        return Ok(None);
+    }
+
+    // A staged object is minutes old and in the hot pool by construction, so a cold one is unreachable
+    // rather than a case to handle — but `Spool::download` reports it as an error rather than as nothing to
+    // scan, which would be a bypass.
+    let spool = Spool::download(store, staging).await?;
+    let file = spool.open().await?;
+
+    match scanner.scan_reader(file, spool.size()).await {
+        Ok(dam_media::antivirus::Verdict::Clean) => Ok(Some(spool)),
         Ok(dam_media::antivirus::Verdict::Infected(signature)) => {
             tracing::warn!(%upload_id, %signature, "upload refused: infected");
             Err(Error::Permanent(format!(
                 "upload {upload_id} refused: {signature}"
             )))
         }
+        // Only if the object grew between the `HEAD` and the download. Treated exactly as if the `HEAD` had
+        // said so.
         Ok(dam_media::antivirus::Verdict::TooLarge { bytes, limit }) => {
-            // Accepted, and said out loud. A DAM cannot refuse every video master, and a silent skip is how
-            // an operator comes to believe everything is scanned.
-            tracing::warn!(
-                %upload_id,
-                bytes,
-                limit,
-                "upload accepted WITHOUT a virus scan: larger than the scanner accepts",
-            );
-            Ok(())
+            accepted_unscanned(upload_id, bytes, limit);
+            Ok(Some(spool))
         }
         Err(error @ dam_media::antivirus::Error::Unreachable { .. }) => {
             Err(Error::Transient(error.to_string()))
@@ -678,6 +675,17 @@ async fn scan(
             Err(Error::Permanent(error.to_string()))
         }
     }
+}
+
+/// Accepted, and said out loud. A DAM cannot refuse every video master, and a silent skip is how an operator
+/// comes to believe everything is scanned.
+fn accepted_unscanned(upload_id: &str, bytes: u64, limit: u64) {
+    tracing::warn!(
+        %upload_id,
+        bytes,
+        limit,
+        "upload accepted WITHOUT a virus scan: larger than the scanner accepts",
+    );
 }
 
 /// A promoted object, however it got there.
