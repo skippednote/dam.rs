@@ -2980,6 +2980,15 @@ export interface components {
             legal_hold: boolean;
             /** @description Sniffed on ingest, never taken from the client (`assets.mime`). */
             mime: string;
+            /**
+             * @description True when derivation has finished and nothing this deployment has can draw the file — audio, a DOCX.
+             *
+             *     Final, unlike an absent `thumbnail_url`, which on its own means "not rendered yet". The two used to be
+             *     indistinguishable, so a grid drew "Preview processing" on every MP3 in a library forever; a cell that
+             *     sees this draws the file type and says there is no preview instead. Never true alongside a
+             *     `thumbnail_url`: derivation clears it when a thumbnail appears.
+             */
+            no_preview: boolean;
             provenance_state: components["schemas"]["ProvenanceState"];
             /**
              * Format: date-time

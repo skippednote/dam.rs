@@ -342,6 +342,48 @@ async fn the_page_carries_what_the_grid_draws(f: &Fixture) {
     assert!(page["offset"].is_number());
 }
 
+async fn an_asset_nothing_can_draw_says_so_and_one_not_yet_drawn_does_not(f: &Fixture) {
+    // Two assets with no thumbnail, which used to be indistinguishable on the wire: one derivation has not reached,
+    // and one it has looked at and found nothing can draw — an MP3. The grid drew "Preview processing" for both,
+    // forever for the second. `no_preview` is what tells them apart, on the page and on the detail alike.
+    let pending = asset(&f.acme, "not-yet-derived.jpg").await;
+    let silent = asset(&f.acme, "voice-memo.mp3").await;
+    sqlx::query(
+        "UPDATE assets SET mime = 'audio/mpeg', \
+                no_preview_reason = 'no renderer can read this: not a known file format' \
+          WHERE id = $1",
+    )
+    .bind(silent)
+    .execute(&f.acme)
+    .await
+    .expect("verdict");
+
+    let page = json(send(&f.app, get("/assets?limit=200", Some(&f.key))).await).await;
+    let item = |id: Uuid| {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|i| i["id"].as_str() == Some(&id.to_string()))
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is on the page"))
+    };
+    assert_eq!(
+        item(pending)["no_preview"],
+        false,
+        "not derived yet is not final"
+    );
+    assert_eq!(
+        item(silent)["no_preview"],
+        true,
+        "derivation's verdict reaches the grid"
+    );
+    assert!(item(silent)["thumbnail_url"].is_null());
+
+    let detail = json(send(&f.app, get(&format!("/assets/{silent}"), Some(&f.key))).await).await;
+    assert_eq!(detail["no_preview"], true, "and the detail panel: {detail}");
+}
+
 async fn paging_parameters_are_honoured_and_clamped(f: &Fixture) {
     for n in 0..5 {
         asset(&f.acme, &format!("paged-{n}.jpg")).await;
@@ -680,6 +722,7 @@ async fn authentication_and_isolation_hold() {
 async fn the_page_contract_holds() {
     let f = fixture().await;
     the_page_carries_what_the_grid_draws(&f).await;
+    an_asset_nothing_can_draw_says_so_and_one_not_yet_drawn_does_not(&f).await;
     paging_parameters_are_honoured_and_clamped(&f).await;
     an_unknown_order_is_refused_rather_than_silently_defaulted(&f).await;
 }

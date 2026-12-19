@@ -74,6 +74,13 @@ pub struct AssetSummary {
     /// deserves to know why rather than to meet a failing button" — and the bar beside it offered Delete
     /// regardless, because `legal_hold` was only on the detail payload and the grid could not know.
     pub legal_hold: bool,
+    /// True when derivation has finished and nothing this deployment has can draw the file — audio, a DOCX.
+    ///
+    /// Final, unlike an absent `thumbnail_url`, which on its own means "not rendered yet". The two used to be
+    /// indistinguishable, so a grid drew "Preview processing" on every MP3 in a library forever; a cell that
+    /// sees this draws the file type and says there is no preview instead. Never true alongside a
+    /// `thumbnail_url`: derivation clears it when a thumbnail appears.
+    pub no_preview: bool,
 }
 
 /// One page of results.

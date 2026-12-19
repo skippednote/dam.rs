@@ -323,16 +323,28 @@ pub async fn handle(context: &Context, job: &Job) -> Result<()> {
                 rendered = ?derived.rendered,
                 already = ?derived.already,
                 refused = ?derived.refused,
+                no_preview = derived.no_preview().is_some(),
                 "derivatives rendered"
             );
 
             // Indexed after the derivatives exist, so an asset appearing in search already has a thumbnail to
             // draw. The other order makes a result render as a placeholder for however long the derive takes.
+            // Indexed regardless of whether anything rendered: an MP3 is still an asset somebody searches for.
             enqueue_index(&context.global, job.tenant_id, asset_id).await?;
 
-            // Hashed and coloured, unconditionally. Unlike enrichment this needs no credential, no budget and
-            // no tenant opt-in — it is arithmetic over a proxy the library already has, so there is nothing to
-            // switch on and nothing to bill. Queued here because this is where the proxy starts existing.
+            // Everything below reads the proxy, and an asset with no thumbnail has no proxy either — every profile
+            // renders from the same bytes, so they stand or fall together. Queueing them anyway is what an audio
+            // file used to do: each pass waited for a proxy that was never coming, burned its five attempts,
+            // dead-lettered, and did it all again on every re-derive — a dead-letter queue full of non-failures
+            // hiding the real ones.
+            if !derived.has_thumbnail() {
+                return Ok(());
+            }
+
+            // Hashed and coloured for everything that has a proxy. Unlike enrichment this needs no credential, no
+            // budget and no tenant opt-in — it is arithmetic over a proxy the library already has, so there is
+            // nothing to switch on and nothing to bill. Queued here because this is where the proxy starts
+            // existing.
             enqueue_similarity(&context.global, job.tenant_id, asset_id).await?;
 
             // And described, if the tenant has switched that on. Checked *before* enqueueing rather than only

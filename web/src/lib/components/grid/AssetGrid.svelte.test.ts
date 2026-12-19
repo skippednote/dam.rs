@@ -35,7 +35,8 @@ function asset(index: number): AssetSummary {
 		is_favourite: index % 3 === 0,
 		average_stars: index % 5 === 0 ? 4 : null,
 		// Paperwork flag, as every summary now carries it (Q.9).
-		has_attachment: false
+		has_attachment: false,
+		no_preview: false
 	};
 }
 
@@ -267,5 +268,53 @@ describe('an empty grid', () => {
 		await expect
 			.element(screen.getByRole('status').filter({ hasText: /no assets/i }))
 			.toBeInTheDocument();
+	});
+});
+
+describe('a cell with no thumbnail', () => {
+	// Two different facts that used to look identical: no thumbnail *yet*, and none ever. Only the server knows
+	// which, so the cell draws what `no_preview` says rather than guessing from the MIME type.
+	function noThumbnail(mime: string, no_preview: boolean, tier: AssetSummary['tier'] = 'hot') {
+		return { ...asset(1), filename: 'take-1.mp3', mime, tier, thumbnail_url: null, no_preview };
+	}
+
+	it('says a preview is processing when derivation has not finished', async () => {
+		const screen = await grid([noThumbnail('audio/mpeg', false)]);
+		await expect
+			.element(screen.getByTestId('thumbnail-placeholder'))
+			.toHaveTextContent('Preview processing');
+	});
+
+	it('says there is no preview, with the file type, when derivation found nothing can draw it', async () => {
+		const screen = await grid([noThumbnail('audio/mpeg', true)]);
+		const placeholder = screen.getByTestId('thumbnail-placeholder');
+		await expect.element(placeholder).toHaveTextContent('No preview');
+		await expect.element(placeholder).not.toHaveTextContent(/processing/i);
+		await expect
+			.element(screen.getByTestId('file-type-icon'))
+			.toHaveAttribute('data-file-type', 'audio');
+	});
+
+	it('does not promise an archived file a preview it will never get', async () => {
+		// The archive branch says "preview pending", which is a promise; a verdict outranks it.
+		const screen = await grid([noThumbnail('audio/mpeg', true, 'archive')]);
+		await expect
+			.element(screen.getByTestId('thumbnail-placeholder'))
+			.toHaveTextContent('No preview');
+	});
+
+	it.each([
+		['audio/wav', 'audio'],
+		['video/x-matroska', 'video'],
+		['application/pdf', 'pdf'],
+		['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'document'],
+		['application/zip', 'archive'],
+		['text/csv', 'text'],
+		['application/octet-stream', 'file']
+	])('draws %s with the %s icon', async (mime, kind) => {
+		const screen = await grid([noThumbnail(mime, true)]);
+		await expect
+			.element(screen.getByTestId('file-type-icon'))
+			.toHaveAttribute('data-file-type', kind);
 	});
 });

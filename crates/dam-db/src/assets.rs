@@ -45,6 +45,12 @@ pub struct Summary {
     /// cannot delete an asset deserves to know why rather than to meet a failing button" — and the bar next to
     /// it offered Delete regardless, which is exactly the failing button that comment is about.
     pub legal_hold: bool,
+    /// Derivation finished and nothing this deployment has can draw the file — an MP3, a DOCX.
+    ///
+    /// A terminal verdict, and on the summary because it is the difference between two grid cells that otherwise
+    /// look identical: an asset with no thumbnail *yet* and one that will never have one. Before this the grid
+    /// could only say "Preview processing" for both, and said it forever about every audio file in a library.
+    pub no_preview: bool,
 }
 
 /// One page, with the total the same predicate produced.
@@ -159,7 +165,7 @@ where
     let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT assets.id, assets.filename, assets.mime, assets.bytes, assets.width, assets.height, \
                 assets.rights_state, assets.provenance_state, assets.published_at, \
-                assets.legal_hold, \
+                assets.legal_hold, assets.no_preview_reason IS NOT NULL AS no_preview, \
                 placement.storage_class, placement.restore_state, \
                 count(*) OVER () AS total \
          FROM assets ",
@@ -209,6 +215,7 @@ where
                 tag_confidence: None,
                 published_at: row.get("published_at"),
                 legal_hold: row.get("legal_hold"),
+                no_preview: row.get("no_preview"),
             })
         })
         .collect::<Result<Vec<Summary>, Error>>()?;
@@ -246,7 +253,7 @@ where
     let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT assets.id, assets.filename, assets.mime, assets.bytes, assets.width, assets.height, \
                 assets.rights_state, assets.provenance_state, assets.published_at, \
-                assets.legal_hold, \
+                assets.legal_hold, assets.no_preview_reason IS NOT NULL AS no_preview, \
                 placement.storage_class, placement.restore_state, \
                 count(*) OVER () AS total \
          FROM assets \
@@ -295,6 +302,7 @@ where
                 tag_confidence: None,
                 published_at: row.get("published_at"),
                 legal_hold: row.get("legal_hold"),
+                no_preview: row.get("no_preview"),
             })
         })
         .collect::<Result<Vec<Summary>, Error>>()?;
@@ -406,6 +414,7 @@ where
                 assets.duration_ms, assets.page_count, \
                 assets.color_space, assets.has_alpha, assets.content_hash, assets.status, \
                 assets.enrichment_state, assets.legal_hold, assets.release_at, assets.expires_at, \
+                assets.no_preview_reason IS NOT NULL AS no_preview, \
                 assets.version_no, assets.created_at, assets.updated_at, \
                 coalesce(m.values, '{}'::jsonb) AS values, \
                 coalesce(m.technical, '{}'::jsonb) AS technical, \
@@ -441,6 +450,7 @@ where
             tag_confidence: None,
             published_at: row.get("published_at"),
             legal_hold: row.get("legal_hold"),
+            no_preview: row.get("no_preview"),
         },
         values: row.get("values"),
         technical: row.get("technical"),
@@ -571,4 +581,48 @@ pub async fn set_published(
         }
     };
     Ok(changed.rows_affected() > 0)
+}
+
+/// Records derivation's verdict on whether anything can be drawn for an asset.
+///
+/// `Some(reason)` when derivation finished and no renderer could read the file; `None` when it produced a
+/// thumbnail, which clears an earlier verdict — a deployment that gains a renderer re-derives, and the row should
+/// describe the build that looked at it last rather than the first. See `0040_no_preview.sql`.
+///
+/// Written only when the value changes, so a re-derive that reaches the same verdict does not move `updated_at`
+/// and make an unchanged asset look edited to anything syncing on it.
+pub async fn record_no_preview<'e, E>(
+    executor: E,
+    asset_id: Uuid,
+    reason: Option<&str>,
+) -> Result<(), Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query(
+        "UPDATE assets SET no_preview_reason = $2, updated_at = now() \
+         WHERE id = $1 AND no_preview_reason IS DISTINCT FROM $2",
+    )
+    .bind(asset_id)
+    .bind(reason)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Why derivation found nothing to draw for an asset, or `None` when it has not reached that verdict.
+///
+/// `None` covers both "rendered" and "not derived yet". The stages that read a proxy ask this only once they
+/// have found none, and it is what tells them apart: no proxy *and* a verdict is final, no proxy and no verdict
+/// is a derive job that has not finished.
+pub async fn no_preview_reason<'e, E>(executor: E, asset_id: Uuid) -> Result<Option<String>, Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let reason: Option<Option<String>> =
+        sqlx::query_scalar("SELECT no_preview_reason FROM assets WHERE id = $1")
+            .bind(asset_id)
+            .fetch_optional(executor)
+            .await?;
+    Ok(reason.flatten())
 }

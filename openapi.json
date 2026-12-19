@@ -8137,7 +8137,8 @@
           "provenance_state",
           "is_favourite",
           "has_attachment",
-          "legal_hold"
+          "legal_hold",
+          "no_preview"
         ],
         "properties": {
           "average_stars": {
@@ -8182,6 +8183,10 @@
           "mime": {
             "type": "string",
             "description": "Sniffed on ingest, never taken from the client (`assets.mime`)."
+          },
+          "no_preview": {
+            "type": "boolean",
+            "description": "True when derivation has finished and nothing this deployment has can draw the file — audio, a DOCX.\n\nFinal, unlike an absent `thumbnail_url`, which on its own means \"not rendered yet\". The two used to be\nindistinguishable, so a grid drew \"Preview processing\" on every MP3 in a library forever; a cell that\nsees this draws the file type and says there is no preview instead. Never true alongside a\n`thumbnail_url`: derivation clears it when a thumbnail appears."
           },
           "provenance_state": {
             "$ref": "#/components/schemas/ProvenanceState"

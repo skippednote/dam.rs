@@ -105,6 +105,11 @@ pub async fn asset(
     .map_err(dam_db::Error::from)?;
     let credential = dam_db::ai_credentials::current(conn.executor()).await?;
     let proxy = dam_db::derivatives::current_proxy(conn.executor(), asset_id).await?;
+    // Only meaningful when there is no proxy, and read in the same transaction so the two agree — see below.
+    let no_preview = match proxy {
+        Some(_) => None,
+        None => dam_db::assets::no_preview_reason(conn.executor(), asset_id).await?,
+    };
     let (vocabulary, term_count) =
         enrichment::vocabulary(conn.executor(), VOCABULARY_LIMIT).await?;
     conn.commit().await?;
@@ -168,6 +173,19 @@ pub async fn asset(
     }
 
     let Some(proxy) = proxy else {
+        if let Some(reason) = no_preview {
+            // Derivation has already concluded nothing can draw this file — an MP3, a DOCX. There is no proxy
+            // and there will not be one, so a retry would burn the attempt budget and dead-letter a job that
+            // never failed. Skipped, with derivation's own reason, so the run row says why.
+            return skip(
+                global,
+                slug,
+                asset_id,
+                run_id,
+                &format!("there is no preview to describe: {reason}"),
+            )
+            .await;
+        }
         // Transient on purpose: a proxy appears when the derive job finishes, and the enrich job is normally
         // chained after it. Retrying is right, and the attempt budget is what stops it forever.
         return Err(Error::Transient(format!(
