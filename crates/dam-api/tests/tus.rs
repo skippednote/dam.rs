@@ -590,9 +590,9 @@ async fn a_replayed_chunk_is_refused_rather_than_appended_twice(f: &Fixture) {
 }
 
 async fn a_chunk_over_the_memory_bound_is_refused(f: &Fixture) {
-    // The engine buffers a sub-part tail in memory, so an unbounded PATCH body is a memory-exhaustion
-    // primitive: one request per connection, each holding its whole chunk. Refused on Content-Length,
-    // so nothing is buffered to find out.
+    // The per-request cap. Memory is bounded by streaming now, but one request should still not be able to
+    // make the server upload an unbounded amount and then discard it. No `Content-Length` here, so this is
+    // the cap counted as the body arrives; a client that sends one is refused from the header alone.
     let id = create(&f.app, &f.key, u64::from(u32::MAX)).await;
     let oversized = vec![0u8; dam_api::tus::MAX_CHUNK_BYTES + 1];
 
@@ -1128,4 +1128,342 @@ async fn caps_are_enforced_before_a_byte_moves() {
     a_soft_cap_over_its_limit_still_accepts_the_upload(&f).await;
     // Last, because it leaves a hard cap configured.
     a_hard_cap_refuses_the_session_rather_than_the_completion(&f).await;
+}
+
+// ─── the body is read after authorisation, and never whole ─────────────────
+
+/// A PATCH body that records whether anything polled it.
+///
+/// What the unauthorised cases assert on: a status alone cannot tell "refused, having read the body"
+/// from "refused without reading it", and the first is the memory exhaustion this guards against.
+fn watched_body(polled: Arc<std::sync::atomic::AtomicBool>) -> Body {
+    let mut sent = false;
+    Body::from_stream(futures::stream::poll_fn(move |_| {
+        polled.store(true, std::sync::atomic::Ordering::SeqCst);
+        if sent {
+            return std::task::Poll::Ready(None);
+        }
+        sent = true;
+        std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(
+            axum::body::Bytes::from_static(b"hello"),
+        )))
+    }))
+}
+
+async fn an_unauthorised_patch_is_refused_without_reading_its_body(f: &Fixture) {
+    let id = create(&f.app, &f.key, 10).await;
+
+    for (credential, expected, case) in [
+        (None, StatusCode::UNAUTHORIZED, "no key"),
+        (
+            Some(f.read_only_key.as_str()),
+            StatusCode::FORBIDDEN,
+            "a read-only key",
+        ),
+        (
+            Some(f.other_key.as_str()),
+            StatusCode::NOT_FOUND,
+            "another tenant's key",
+        ),
+    ] {
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut request = Request::patch(format!("/uploads/{id}"))
+            .header("Tus-Resumable", TUS_VERSION)
+            .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+            .header("Upload-Offset", "0");
+        if let Some(key) = credential {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let response = send(
+            &f.app,
+            request.body(watched_body(polled.clone())).expect("request"),
+        )
+        .await;
+
+        assert_eq!(response.status(), expected, "{case}");
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::SeqCst),
+            "{case}: the body was read before the caller was refused"
+        );
+    }
+}
+
+/// The resumable store with a record of the largest single write it was handed.
+///
+/// A write is the size of what the engine had to hold to make it, so the largest one is the bound on what a
+/// PATCH held — without measuring memory, which is flaky and says nothing about which buffer was at fault.
+struct Measured {
+    inner: FakeS3Store,
+    largest_write: std::sync::atomic::AtomicUsize,
+}
+
+impl Measured {
+    fn saw(&self, bytes: usize) {
+        self.largest_write
+            .fetch_max(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl dam_store::BlobStore for Measured {
+    fn driver(&self) -> &'static str {
+        self.inner.driver()
+    }
+    fn capabilities(&self) -> dam_store::Capabilities {
+        self.inner.capabilities()
+    }
+    fn latency_class(&self) -> dam_core::LatencyClass {
+        self.inner.latency_class()
+    }
+    async fn put(
+        &self,
+        key: &dam_store::Key,
+        body: axum::body::Bytes,
+        class: dam_core::StorageClass,
+    ) -> dam_store::Result<dam_store::Placement> {
+        self.saw(body.len());
+        self.inner.put(key, body, class).await
+    }
+    async fn get(
+        &self,
+        key: &dam_store::Key,
+        range: Option<dam_store::ByteRange>,
+    ) -> dam_store::Result<dam_store::GetOutcome> {
+        self.inner.get(key, range).await
+    }
+    async fn head(&self, key: &dam_store::Key) -> dam_store::Result<dam_store::ObjectState> {
+        self.inner.head(key).await
+    }
+    async fn delete(&self, key: &dam_store::Key) -> dam_store::Result<()> {
+        self.inner.delete(key).await
+    }
+    async fn list(&self, prefix: &str, limit: usize) -> dam_store::Result<Vec<dam_store::Key>> {
+        self.inner.list(prefix, limit).await
+    }
+    async fn transition(
+        &self,
+        key: &dam_store::Key,
+        to: dam_core::StorageClass,
+    ) -> dam_store::Result<()> {
+        self.inner.transition(key, to).await
+    }
+    async fn copy(
+        &self,
+        from: &dam_store::Key,
+        to: &dam_store::Key,
+        size: u64,
+        class: dam_core::StorageClass,
+    ) -> dam_store::Result<()> {
+        self.inner.copy(from, to, size, class).await
+    }
+    async fn restore(
+        &self,
+        key: &dam_store::Key,
+        tier: dam_core::RestoreTier,
+        keep_for: std::time::Duration,
+    ) -> dam_store::Result<dam_store::RestoreTicket> {
+        self.inner.restore(key, tier, keep_for).await
+    }
+    async fn presign_get(
+        &self,
+        key: &dam_store::Key,
+        ttl: std::time::Duration,
+    ) -> dam_store::Result<String> {
+        self.inner.presign_get(key, ttl).await
+    }
+    async fn presign_put(
+        &self,
+        key: &dam_store::Key,
+        ttl: std::time::Duration,
+    ) -> dam_store::Result<String> {
+        self.inner.presign_put(key, ttl).await
+    }
+}
+
+#[async_trait::async_trait]
+impl dam_store::ResumableStore for Measured {
+    async fn begin_resumable(
+        &self,
+        key: &dam_store::Key,
+        class: dam_core::StorageClass,
+    ) -> dam_store::Result<String> {
+        self.inner.begin_resumable(key, class).await
+    }
+    async fn upload_resumable_part(
+        &self,
+        key: &dam_store::Key,
+        upload_id: &str,
+        part_number: i32,
+        body: axum::body::Bytes,
+    ) -> dam_store::Result<String> {
+        self.saw(body.len());
+        self.inner
+            .upload_resumable_part(key, upload_id, part_number, body)
+            .await
+    }
+    async fn finish_resumable(
+        &self,
+        key: &dam_store::Key,
+        upload_id: &str,
+        parts: &[dam_store::resumable::PartRecord],
+    ) -> dam_store::Result<()> {
+        self.inner.finish_resumable(key, upload_id, parts).await
+    }
+    async fn abort_resumable(
+        &self,
+        key: &dam_store::Key,
+        upload_id: &str,
+    ) -> dam_store::Result<()> {
+        self.inner.abort_resumable(key, upload_id).await
+    }
+}
+
+/// Deterministic bytes, so a mis-assembled upload is visible rather than plausible.
+fn payload(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// `bytes` as a streamed body of `frame`-sized pieces, optionally failing after `fail_after` of them — the
+/// shape of a client whose connection drops mid-chunk.
+fn streamed(bytes: &[u8], frame: usize, fail_after: Option<usize>) -> Body {
+    let mut frames: Vec<Result<axum::body::Bytes, std::io::Error>> = bytes
+        .chunks(frame)
+        .map(|piece| Ok(axum::body::Bytes::copy_from_slice(piece)))
+        .collect();
+    if let Some(keep) = fail_after {
+        frames.truncate(keep);
+        frames.push(Err(std::io::Error::other("the client went away")));
+    }
+    Body::from_stream(futures::stream::iter(frames))
+}
+
+fn patch_request(id: &str, key: &str, offset: u64, body: Body) -> Request<Body> {
+    Request::patch(format!("/uploads/{id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .header("Tus-Resumable", TUS_VERSION)
+        .header(header::CONTENT_TYPE, "application/offset+octet-stream")
+        .header("Upload-Offset", offset.to_string())
+        .body(body)
+        .expect("request")
+}
+
+/// The bytes the session assembles into, after completing it.
+async fn assembled(f: &Fixture, store: &Measured, id: &str) -> Vec<u8> {
+    let slug = dam_core::TenantSlug::new("acme").expect("slug");
+    let tenant_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM dam_global.tenants WHERE slug = 'acme'")
+            .fetch_one(&f.global)
+            .await
+            .expect("tenant");
+    let mut conn = dam_db::TenantConn::begin(&f.global, &slug)
+        .await
+        .expect("conn");
+    let mut session = dam_db::uploads::load(conn.executor(), tenant_id, id)
+        .await
+        .expect("load")
+        .expect("the session");
+    conn.commit().await.expect("commit");
+
+    let key = dam_store::resumable::complete(store, &mut session, dam_core::StorageClass::Standard)
+        .await
+        .expect("complete");
+    dam_store::BlobStore::get(store, &key, None)
+        .await
+        .expect("get")
+        .into_bytes(&key)
+        .expect("bytes")
+        .to_vec()
+}
+
+async fn a_large_patch_is_written_out_in_parts_rather_than_held_whole(f: &Fixture) {
+    let store = Arc::new(Measured {
+        inner: FakeS3Store::with_test_clock().0,
+        largest_write: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let app = tus::router(tus::AppState::new(f.global.clone(), store.clone()));
+
+    // Most of the per-request cap, in the 1 MiB frames a network delivers it in.
+    let frame = 1024 * 1024;
+    let bytes = payload(40 * frame + 123);
+    let id = create(&app, &f.key, bytes.len() as u64).await;
+
+    let response = send(
+        &app,
+        patch_request(&id, &f.key, 0, streamed(&bytes, frame, None)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        header_of(&response, "upload-offset"),
+        Some(bytes.len().to_string())
+    );
+
+    let largest = store
+        .largest_write
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        largest <= dam_store::resumable::STREAM_PART_BYTES + frame,
+        "one write of {largest} bytes: the {}-byte PATCH was held whole rather than streamed",
+        bytes.len()
+    );
+    assert!(
+        assembled(f, &store, &id).await == bytes,
+        "streaming in parts must still assemble exactly the bytes that were sent"
+    );
+}
+
+async fn a_patch_whose_body_fails_part_way_records_nothing(f: &Fixture) {
+    let store = Arc::new(Measured {
+        inner: FakeS3Store::with_test_clock().0,
+        largest_write: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let app = tus::router(tus::AppState::new(f.global.clone(), store.clone()));
+
+    let frame = 1024 * 1024;
+    let bytes = payload(40 * frame);
+    let id = create(&app, &f.key, bytes.len() as u64).await;
+
+    // Past the first part, so something was uploaded before the body failed.
+    let failed = send(
+        &app,
+        patch_request(&id, &f.key, 0, streamed(&bytes, frame, Some(20))),
+    )
+    .await;
+    assert_eq!(failed.status(), StatusCode::BAD_REQUEST);
+
+    let head = send(
+        &app,
+        Request::head(format!("/uploads/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", f.key))
+            .header("Tus-Resumable", TUS_VERSION)
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        header_of(&head, "upload-offset").as_deref(),
+        Some("0"),
+        "a chunk that did not arrive whole must not move the offset"
+    );
+
+    // The client resumes from the offset it was given, and the parts the failed attempt uploaded are
+    // replaced rather than assembled twice.
+    let retried = send(
+        &app,
+        patch_request(&id, &f.key, 0, streamed(&bytes, frame, None)),
+    )
+    .await;
+    assert_eq!(retried.status(), StatusCode::NO_CONTENT);
+    assert!(
+        assembled(f, &store, &id).await == bytes,
+        "a retry after a failed chunk must assemble exactly the bytes that were sent"
+    );
+}
+
+#[tokio::test]
+async fn a_patch_body_is_read_after_authorisation_and_never_whole() {
+    let f = fixture().await;
+    an_unauthorised_patch_is_refused_without_reading_its_body(&f).await;
+    a_large_patch_is_written_out_in_parts_rather_than_held_whole(&f).await;
+    a_patch_whose_body_fails_part_way_records_nothing(&f).await;
 }

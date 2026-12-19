@@ -30,14 +30,25 @@
 //! interleave, producing an object whose digest matches nothing anyone can compute — and it fails
 //! *silently*, at whatever fraction of uploads a proxy happens to serve from cache.
 //!
+//! ## A PATCH body is read last, and as a stream
+//!
+//! The handler authorises the caller and loads the session before it reads a byte of the body. The body
+//! used to be an extractor, which axum runs before the handler: anybody — no key, a revoked one, another
+//! tenant's — could make the server read and hold up to [`MAX_CHUNK_BYTES`] per request before being told
+//! 401. That is a memory exhaustion primitive available without a credential.
+//!
+//! The body is then streamed into the engine (`resumable::patch_stream`), which writes it out a part at a
+//! time, so even an authorised chunk is held [`resumable::STREAM_PART_BYTES`] at a time rather than whole.
+//!
 //! ## Chunks are bounded
 //!
-//! [`MAX_CHUNK_BYTES`] caps a single PATCH. The engine assembles the sub-part tail in memory, so an
-//! unbounded body is a memory exhaustion primitive: one request per connection, each holding its whole
-//! chunk. The cap is a memory bound and not a limit on upload size — a client sends a 200 GB file as
-//! however many chunks it likes.
+//! [`MAX_CHUNK_BYTES`] still caps a single PATCH, refused from `Content-Length` before anything is read
+//! when the client sends one, and counted as the body arrives when it does not. It no longer bounds memory
+//! — streaming does that — but it does bound how much one request can make the server upload and then
+//! discard if the client disappears before the end. It is not a limit on upload size: a client sends a
+//! 200 GB file as however many chunks it likes.
 
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -47,6 +58,7 @@ use dam_core::StorageClass;
 use dam_core::policy::Action;
 use dam_db::{auth, uploads};
 use dam_store::{ResumableStore, resumable};
+use futures::StreamExt as _;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,7 +77,7 @@ pub const TUS_VERSION: &str = "1.0.0";
 /// have silently ignored.
 const TUS_EXTENSIONS: &str = "creation,termination";
 
-/// The largest single PATCH body. See the module docs — this is a memory bound.
+/// The largest single PATCH body. See the module docs.
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 /// The largest upload this server will accept.
@@ -477,8 +489,12 @@ pub(crate) async fn patch_upload(
     State(state): State<Arc<AppState>>,
     Path(upload_id): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    // `Body`, not `Bytes`: an extractor that reads the body runs before this handler does, which would read
+    // the whole chunk for a caller about to be refused. See the module docs.
+    body: Body,
 ) -> Result<Response, Refusal> {
+    let caller = authorize(&state, &headers, Action::Manage).await?;
+
     if header_str(&headers, "content-type") != Some("application/offset+octet-stream") {
         // Mandated by the protocol, and load-bearing: a proxy that rewrites the type is a proxy that
         // may have rewritten the body, and appending rewritten bytes at a byte offset is unrecoverable.
@@ -488,18 +504,45 @@ pub(crate) async fn patch_upload(
         .ok_or(Refusal::BadRequest)?
         .parse()
         .map_err(|_| Refusal::BadRequest)?;
+    // Refused from the header when the client sends one, so an oversized chunk is not read to find out.
+    if header_str(&headers, "content-length")
+        .and_then(|length| length.parse::<u64>().ok())
+        .is_some_and(|length| length > MAX_CHUNK_BYTES as u64)
+    {
+        return Err(Refusal::TooLarge);
+    }
 
-    let caller = authorize(&state, &headers, Action::Manage).await?;
     let mut session = load(&state, &caller, &upload_id).await?;
 
-    let outcome = resumable::patch(
+    // Counted as it arrives as well, for a body with no `Content-Length` (chunked transfer encoding).
+    let mut received = 0usize;
+    let chunks = body.into_data_stream().map(move |frame| {
+        let frame = frame.map_err(BodyError::Read)?;
+        received = received.saturating_add(frame.len());
+        if received > MAX_CHUNK_BYTES {
+            return Err(BodyError::TooLarge);
+        }
+        Ok(frame)
+    });
+
+    let outcome = resumable::patch_stream(
         state.store.as_ref(),
         &mut session,
         at_offset,
-        body,
+        chunks,
         state.class,
     )
-    .await?;
+    .await
+    .map_err(|error| match error {
+        resumable::StreamError::Body(BodyError::TooLarge) => Refusal::TooLarge,
+        resumable::StreamError::Body(BodyError::Read(error)) => {
+            // Usually the client went away mid-chunk. Nothing was recorded, so its next HEAD reports the
+            // offset from before this request and it resumes from there.
+            tracing::debug!(%error, upload_id, "a PATCH body could not be read");
+            Refusal::BadRequest
+        }
+        resumable::StreamError::Store(error) => error.into(),
+    })?;
 
     match outcome {
         resumable::PatchOutcome::Accepted { new_offset } => {
@@ -571,6 +614,14 @@ async fn delete_upload(
     uploads::save(conn.executor(), &session).await?;
     conn.commit().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Why a PATCH body stopped before its end.
+#[derive(Debug)]
+enum BodyError {
+    /// More than [`MAX_CHUNK_BYTES`] arrived.
+    TooLarge,
+    Read(axum::Error),
 }
 
 /// Loads a session belonging to the caller's tenant.
