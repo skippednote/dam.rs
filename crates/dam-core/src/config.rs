@@ -57,6 +57,7 @@ pub struct Config {
     #[serde(default)]
     pub security: SecurityConfig,
     pub ai: AiConfig,
+    pub jobs: JobsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +240,30 @@ pub struct SecurityConfig {
     pub timestamp_authority: Option<String>,
 }
 
+/// How long the job queue keeps finished jobs (`DAMRS_JOBS__KEEP_SUCCEEDED_DAYS`, `DAMRS_JOBS__KEEP_DEAD_DAYS`).
+///
+/// The worker deletes older ones on its five-minute sweep. `0` keeps that class forever, which is what every
+/// deployment did before this existed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobsConfig {
+    /// Days to keep `succeeded` and `cancelled` jobs after they finish. Long enough to debug last week; after
+    /// that a finished job is only weight on every index of the hottest table in the control plane.
+    pub keep_succeeded_days: u32,
+    /// Days to keep `dead` jobs. Longer, because a dead job is the record of work that has to be looked at
+    /// and put back once the cause is fixed, and what stops the abandoned-upload sweep re-finalising an upload that cannot finish.
+    pub keep_dead_days: u32,
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self {
+            keep_succeeded_days: 7,
+            keep_dead_days: 30,
+        }
+    }
+}
+
 /// Where the per-tenant Tantivy indexes live (§19).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -333,6 +358,7 @@ impl Default for Config {
             search: SearchConfig::default(),
             telemetry: TelemetryConfig::default(),
             ai: AiConfig::default(),
+            jobs: JobsConfig::default(),
         }
     }
 }

@@ -115,6 +115,8 @@ pub struct Options {
     pub lease: Duration,
     /// Jobs in flight at once. Never below one.
     pub concurrency: usize,
+    /// How long finished jobs are kept before the sweep deletes them. See [`prune_finished_jobs`].
+    pub retention: jobs::Retention,
 }
 
 impl Default for Options {
@@ -122,7 +124,42 @@ impl Default for Options {
         Self {
             lease: LEASE,
             concurrency: CONCURRENCY,
+            retention: jobs::Retention::default(),
         }
+    }
+}
+
+/// Finished jobs one prune statement deletes.
+///
+/// Small enough that a batch's locks and its share of WAL are brief, large enough that a pass is not mostly
+/// round trips.
+pub const PRUNE_BATCH: i64 = 1_000;
+
+/// Prune statements per sweep, per worker.
+///
+/// The sweep runs inline in the claim loop, so this bounds how long a pass holds up claiming: twenty batches is
+/// about a second. At one pass per [`METERING_SWEEP`] that is 20,000 jobs every five minutes per worker, several
+/// million a day — more than the fleet finishes, so a backlog of history drains rather than grows.
+pub const PRUNE_BATCHES_PER_SWEEP: usize = 20;
+
+/// Deletes finished jobs past their retention, a bounded amount per call.
+///
+/// In the worker, on the sweep it already runs, rather than a `damctl` command: a command needs something to
+/// run it on a schedule, and the failure mode of a forgotten cron is the one this exists to end — a table that
+/// only grows. Every worker runs it; the batches skip each other's rows, so two workers pruning at once split
+/// the work instead of contending for it.
+///
+/// A failure is logged and dropped, like the other sweeps: history that waits five more minutes costs nothing.
+pub async fn prune_finished_jobs(global: &sqlx::PgPool, retention: jobs::Retention) {
+    match jobs::prune_finished(global, retention, PRUNE_BATCH, PRUNE_BATCHES_PER_SWEEP).await {
+        Ok(pruned) if pruned.done + pruned.dead > 0 => tracing::info!(
+            done = pruned.done,
+            dead = pruned.dead,
+            more = pruned.more,
+            "pruned finished jobs"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "pruning finished jobs"),
     }
 }
 
@@ -187,8 +224,8 @@ impl std::fmt::Debug for Context {
 /// Drains the jobs it is holding before returning: a worker that dropped claimed jobs on SIGTERM would leave
 /// them locked until the lease lapsed, which turns every deploy into a two-minute stall for whatever was in
 /// flight. Leases keep renewing while it drains.
-pub async fn run(context: Arc<Context>, shutdown: impl Future<Output = ()>) {
-    run_with(context, Options::default(), handle_owned, shutdown).await;
+pub async fn run(context: Arc<Context>, options: Options, shutdown: impl Future<Output = ()>) {
+    run_with(context, options, handle_owned, shutdown).await;
 }
 
 /// [`handle`] with owned arguments, so it can be spawned.
@@ -225,6 +262,7 @@ pub async fn run_with<H, F>(
     // times, still leave one chain each.
     start_missing_metering_chains(&context.global).await;
     start_missing_scrub_chains(&context.global).await;
+    prune_finished_jobs(&context.global, options.retention).await;
     let mut metering_swept = std::time::Instant::now();
 
     loop {
@@ -246,6 +284,7 @@ pub async fn run_with<H, F>(
             start_missing_metering_chains(&context.global).await;
             start_missing_scrub_chains(&context.global).await;
             sweep_abandoned_uploads(&context).await;
+            prune_finished_jobs(&context.global, options.retention).await;
             metering_swept = std::time::Instant::now();
         }
 

@@ -467,6 +467,148 @@ pub async fn has_dead(
     Ok(found.is_some())
 }
 
+/// How long finished jobs are kept before [`prune_finished`] deletes them. `None` keeps them forever.
+///
+/// Two clocks because the two kinds of finished job are kept for different readers. A succeeded (or cancelled)
+/// job is kept for whoever is debugging what just happened, and after a week nobody is. A dead job is the
+/// queue's record that some work was tried to exhaustion, which someone has to see and put back once the cause
+/// is fixed, and the abandoned-upload sweep reads it (`has_dead`) to stop re-finalising an
+/// upload that cannot be finished. That wants weeks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// For `succeeded` and `cancelled` jobs, counted from `finished_at`.
+    pub done: Option<Duration>,
+    /// For `dead` jobs, counted from `finished_at`.
+    pub dead: Option<Duration>,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            done: Some(Duration::from_secs(7 * 24 * 3600)),
+            dead: Some(Duration::from_secs(30 * 24 * 3600)),
+        }
+    }
+}
+
+impl Retention {
+    /// From configuration's day counts, where `0` means keep forever.
+    pub fn from_days(done: u32, dead: u32) -> Self {
+        let days = |n: u32| (n > 0).then(|| Duration::from_secs(u64::from(n) * 24 * 3600));
+        Self {
+            done: days(done),
+            dead: days(dead),
+        }
+    }
+}
+
+/// What [`prune_finished`] deleted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// `succeeded` and `cancelled` jobs deleted.
+    pub done: u64,
+    /// `dead` jobs deleted.
+    pub dead: u64,
+    /// Rows each `DELETE` removed, in order. Never more than the batch size apiece.
+    pub batches: Vec<u64>,
+    /// Whether the last batch was full, so more may be due than this call was allowed to delete.
+    pub more: bool,
+}
+
+/// One batch of the prune for the given states, as a statement. `$1` the cut-off, `$2` the batch size.
+///
+/// The states are literals, not a parameter, because `jobs_finished_idx` is partial on the finished states and
+/// the planner uses a partial index only when it can prove the query's predicate implies the index's: a
+/// parameter proves nothing, and the batch would read the table instead. Within the index a batch is a range
+/// scan on `(state, finished_at)` that stops at the batch size — without it, clearing a year of history would be
+/// a thousand full scans. No `ORDER BY`: which old rows go first does not matter, and an order is a sort the
+/// index might not supply. `SKIP LOCKED` so two workers pruning at once take different rows rather than queueing
+/// on each other's, and so a prune never waits behind anything else holding one of these rows.
+macro_rules! prune_sql {
+    ($states:literal) => {
+        concat!(
+            "DELETE FROM dam_global.jobs WHERE id IN ( \
+                 SELECT id FROM dam_global.jobs \
+                 WHERE state IN (",
+            $states,
+            ") AND finished_at < $1 \
+                 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED \
+             )"
+        )
+    };
+}
+
+/// [`prune_finished`]'s batch for `succeeded` and `cancelled`. Public so a test can `EXPLAIN` it.
+#[doc(hidden)]
+pub const PRUNE_DONE_SQL: &str = prune_sql!("'succeeded', 'cancelled'");
+
+/// [`prune_finished`]'s batch for `dead`. Public so a test can `EXPLAIN` it.
+#[doc(hidden)]
+pub const PRUNE_DEAD_SQL: &str = prune_sql!("'dead'");
+
+/// Deletes finished jobs older than `retention`, `batch` rows per statement, at most `max_batches` statements.
+///
+/// Finished jobs were never deleted. A job is a row from enqueue to `succeeded`, and every upload fans out to
+/// several, so at a thousand tenants the table is mostly history within weeks: every index on it, every vacuum
+/// and every query that has to step over finished rows pays for all of it.
+///
+/// Batched, each `DELETE` its own statement and so its own transaction, so no lock is held longer than one
+/// batch takes and a pass over a large history never becomes one long transaction holding back vacuum. Bounded
+/// by `max_batches` so a caller on a schedule — the worker's sweep — does a known amount per pass and returns;
+/// [`Pruned::more`] says whether there was more to do.
+///
+/// `queued`, `running` and `failed` jobs are never touched, whatever their age.
+///
+/// # Errors
+/// Any database failure. Batches already deleted stay deleted.
+pub async fn prune_finished(
+    pool: &PgPool,
+    retention: Retention,
+    batch: i64,
+    max_batches: usize,
+) -> Result<Pruned, Error> {
+    let mut pruned = Pruned::default();
+    let classes = [
+        (PRUNE_DONE_SQL, retention.done, false),
+        (PRUNE_DEAD_SQL, retention.dead, true),
+    ];
+    for (sql, keep, dead) in classes {
+        let Some(keep) = keep else { continue };
+        // A retention too long to subtract from now is longer than any job has existed: nothing is due.
+        let Some(cutoff) = chrono::Duration::from_std(keep)
+            .ok()
+            .and_then(|keep| Utc::now().checked_sub_signed(keep))
+        else {
+            continue;
+        };
+        loop {
+            if pruned.batches.len() >= max_batches {
+                pruned.more = true;
+                return Ok(pruned);
+            }
+            let deleted = sqlx::query(sql)
+                .bind(cutoff)
+                .bind(batch)
+                .execute(pool)
+                .await?
+                .rows_affected();
+            pruned.batches.push(deleted);
+            if dead {
+                pruned.dead += deleted;
+            } else {
+                pruned.done += deleted;
+            }
+            // A short batch means this class is clear, or that what is left is locked by someone else — a
+            // concurrent prune, which will get it. Either way, move on rather than spin.
+            if i64::try_from(deleted).unwrap_or(i64::MAX) < batch {
+                break;
+            }
+        }
+    }
+    Ok(pruned)
+}
+
 /// Extends a lease. Only the holder of this claim may.
 ///
 /// The fence is not paranoia: without it a worker that had its lease reclaimed could
