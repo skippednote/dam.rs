@@ -36,6 +36,30 @@ that is what the `#![allow(...)]` at the top of each test file is for.
 Database and object-store tests each start their own container through testcontainers, so there is no shared
 fixture to reset and the suites run in parallel. They need Docker running and nothing else.
 
+## Benchmarks
+
+Three criterion benches cover the costs a performance change is most likely to move:
+
+| Bench | Measures |
+|---|---|
+| `cargo bench -p dam-media --bench derive` | one 12 MP JPEG rendered to each built-in profile, and to all three |
+| `cargo bench -p dam-db --bench claim` | one `jobs::claim` of 4 against 10k, 100k and 500k queued jobs (needs Docker) |
+| `cargo bench -p dam-search --bench index` | indexing 1k and 10k documents with one commit, and 20 with a commit each |
+
+They are not a CI gate: a shared runner's timing varies more than the changes worth catching. Compare on one
+machine instead, `main` first:
+
+```sh
+git switch main
+cargo bench -p dam-search --bench index -- --save-baseline main
+git switch my-branch
+cargo bench -p dam-search --bench index -- --baseline main
+```
+
+The second run reports each benchmark's change against `main` and whether it is outside the noise. Put that
+output in the PR. Nothing else on the machine should be busy while either runs, and a bench builds with the
+release profile, which needs a few GB of free disk under `target/`.
+
 ## What a good change looks like
 
 **A test that fails before and passes after.** Not for its own sake — the useful ones assert a *property*
