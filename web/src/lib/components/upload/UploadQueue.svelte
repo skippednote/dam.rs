@@ -238,9 +238,9 @@
 				Acknowledge the metadata requirement above first.
 			</span>
 		{:else}
-			<span class="text-xs text-muted"
-				>Resumable — a dropped connection picks up where it stopped.</span
-			>
+			<span class="text-xs text-muted">
+				Resumable — a dropped connection picks up where it stopped.
+			</span>
 		{/if}
 	</label>
 

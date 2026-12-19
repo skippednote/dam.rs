@@ -180,8 +180,9 @@
 
 	{#if !session.connected}
 		<p class="text-sm text-muted">
-			Not connected. Add an API key in <a class="underline" href={resolve('/settings')}>Settings</a
-			>.
+			Not connected. Add an API key in <a class="underline" href={resolve('/settings')}>
+				Settings
+			</a>.
 		</p>
 	{:else}
 		<div class="flex flex-wrap items-center gap-2">
@@ -335,10 +336,10 @@
 							<li class="flex flex-wrap items-baseline gap-x-3 text-sm">
 								<span class="w-20 capitalize">{row.class}</span>
 								<span class="tabular-nums">{size(row.bytes)}</span>
-								<span class="text-xs text-muted"
-									>{row.assets.toLocaleString()}
-									{row.assets === 1 ? 'asset' : 'assets'}</span
-								>
+								<span class="text-xs text-muted">
+									{row.assets.toLocaleString()}
+									{row.assets === 1 ? 'asset' : 'assets'}
+								</span>
 								<!-- A proportion bar, `aria-hidden` because the two numbers beside it are the
 								     information and a percentage read aloud adds nothing. -->
 								<span

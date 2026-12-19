@@ -123,9 +123,9 @@
 			{/if}
 			{#if view.expires_at}
 				<span class="text-xs text-muted">
-					Link expires <time datetime={view.expires_at}
-						>{new Date(view.expires_at).toLocaleDateString()}</time
-					>
+					Link expires <time datetime={view.expires_at}>
+						{new Date(view.expires_at).toLocaleDateString()}
+					</time>
 				</span>
 			{/if}
 		</div>

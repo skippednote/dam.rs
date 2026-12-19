@@ -240,8 +240,9 @@
 
 	{#if !session.connected}
 		<p class="text-sm text-muted">
-			Not connected. Add an API key in <a class="underline" href={resolve('/settings')}>Settings</a
-			>.
+			Not connected. Add an API key in <a class="underline" href={resolve('/settings')}>
+				Settings
+			</a>.
 		</p>
 	{:else if loading}
 		<p class="text-sm text-muted">Loading…</p>
@@ -387,8 +388,10 @@
 							<a
 								href={site.site_url}
 								rel="external noreferrer"
-								class="text-xs underline decoration-line hover:decoration-fg">{site.site_url}</a
+								class="text-xs underline decoration-line hover:decoration-fg"
 							>
+								{site.site_url}
+							</a>
 						</div>
 
 						<p class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted">

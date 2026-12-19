@@ -53,6 +53,10 @@
 	} from 'phosphor-svelte';
 	let collapsed = $state(false);
 	let darkMode = $state(true);
+	// The accessible name has to contain the visible label ("Light mode" / "Dark mode"), or a
+	// voice-control user saying what they see ("click Dark mode") hits nothing (WCAG 2.5.3).
+	// axe 4.14 enforces this as label-content-name-mismatch; the old "Use dark theme" did not match.
+	const themeLabel = $derived(darkMode ? 'Switch to light mode' : 'Switch to dark mode');
 
 	onMount(() => {
 		// Branding is loaded here because this is the one component on every route, and the store guards
@@ -215,20 +219,20 @@
 			{/if}
 			<span class="brand-copy min-w-0">
 				{#if branding.name}
-					<span class="block truncate text-lg font-semibold tracking-[-0.035em] text-fg"
-						>{branding.name}</span
-					>
+					<span class="block truncate text-lg font-semibold tracking-[-0.035em] text-fg">
+						{branding.name}
+					</span>
 					<!--
 						The tagline is ours, so it does not appear over somebody else's name. A customer's
 						library saying "Find it. Trust it. Use it." is the vendor talking in their building.
 					-->
 				{:else if !session.connected}
-					<span class="block text-lg font-semibold tracking-[-0.035em] text-fg"
-						>dam<span class="text-accent">.</span>rs</span
-					>
-					<span class="block truncate text-[10px] tracking-wide text-muted"
-						>Find it. Trust it. Use it.</span
-					>
+					<span class="block text-lg font-semibold tracking-[-0.035em] text-fg">
+						dam<span class="text-accent">.</span>rs
+					</span>
+					<span class="block truncate text-[10px] tracking-wide text-muted">
+						Find it. Trust it. Use it.
+					</span>
 				{:else}
 					<span class="sr-only">Home</span>
 				{/if}
@@ -271,8 +275,8 @@
 				type="button"
 				class="mb-1 flex h-9 w-full items-center gap-2.5 rounded-md px-2 text-xs text-muted hover:bg-surface hover:text-fg"
 				onclick={toggleTheme}
-				aria-label={darkMode ? 'Use light theme' : 'Use dark theme'}
-				title={collapsed ? (darkMode ? 'Use light theme' : 'Use dark theme') : undefined}
+				aria-label={themeLabel}
+				title={collapsed ? themeLabel : undefined}
 			>
 				{#if darkMode}
 					<Sun size={17} aria-hidden="true" />
@@ -292,14 +296,16 @@
 				></span>
 				{#if session.connected}
 					<!-- The prefix only. It is what an audit log shows, so displaying it discloses nothing new. -->
-					<span class="rail-label truncate font-mono text-muted" title={session.visible}
-						>{session.visible}</span
-					>
+					<span class="rail-label truncate font-mono text-muted" title={session.visible}>
+						{session.visible}
+					</span>
 				{:else}
 					<a
 						class="rail-label truncate text-state-rights-denied-fg underline"
-						href={resolve('/settings')}>Not connected</a
+						href={resolve('/settings')}
 					>
+						Not connected
+					</a>
 				{/if}
 			</div>
 

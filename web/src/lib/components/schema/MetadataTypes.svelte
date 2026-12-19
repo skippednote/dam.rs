@@ -349,15 +349,19 @@
 													class="rounded border border-line px-1.5 text-xs disabled:opacity-40"
 													aria-label={`Move ${key} up in ${type.label}`}
 													disabled={busy || index === 0}
-													onclick={() => move(type, index, -1)}>↑</button
+													onclick={() => move(type, index, -1)}
 												>
+													↑
+												</button>
 												<button
 													type="button"
 													class="rounded border border-line px-1.5 text-xs disabled:opacity-40"
 													aria-label={`Move ${key} down in ${type.label}`}
 													disabled={busy || index === type.field_keys.length - 1}
-													onclick={() => move(type, index, 1)}>↓</button
+													onclick={() => move(type, index, 1)}
 												>
+													↓
+												</button>
 												<button
 													type="button"
 													class="text-xs underline"

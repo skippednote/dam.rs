@@ -328,9 +328,9 @@
 						{collection.item_count}
 						{collection.item_count === 1 ? 'asset' : 'assets'}
 					</span>
-					<span class="rounded border border-line px-1.5 py-0.5 text-xs"
-						>{collection.visibility}</span
-					>
+					<span class="rounded border border-line px-1.5 py-0.5 text-xs">
+						{collection.visibility}
+					</span>
 					{#if collection.pin_hot}
 						<span class="rounded border border-line px-1.5 py-0.5 text-xs">
 							pinned — originals stay hot

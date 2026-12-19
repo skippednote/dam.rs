@@ -186,8 +186,8 @@
 	<!-- A restored copy is temporary and the storage class never changed, so the expiry is the thing to say:
 	     after it, the same asset needs restoring again. -->
 	<p class="text-xs text-muted">
-		A restored copy is available until <time datetime={current.expires_at}
-			>{new Date(current.expires_at).toLocaleString()}</time
-		>.
+		A restored copy is available until <time datetime={current.expires_at}>
+			{new Date(current.expires_at).toLocaleString()}
+		</time>.
 	</p>
 {/if}

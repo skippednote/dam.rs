@@ -217,7 +217,7 @@
 										<button
 											type="button"
 											class="rounded bg-accent px-2 py-0.5 text-xs font-medium text-accent-fg disabled:opacity-50"
-											aria-label={`Confirm ${tag.label} on ${row.filename}`}
+											aria-label={`Yes, confirm ${tag.label} on ${row.filename}`}
 											disabled={deciding === `${row.asset_id}:${tag.term_id}`}
 											onclick={() => decide(row, tag, true)}
 										>
@@ -226,7 +226,7 @@
 										<button
 											type="button"
 											class="rounded border border-line px-2 py-0.5 text-xs disabled:opacity-50"
-											aria-label={`Reject ${tag.label} on ${row.filename}`}
+											aria-label={`No, reject ${tag.label} on ${row.filename}`}
 											disabled={deciding === `${row.asset_id}:${tag.term_id}`}
 											onclick={() => decide(row, tag, false)}
 										>
