@@ -31,7 +31,7 @@ use crate::{Error, Result};
 use base64::Engine as _;
 use dam_ai::batch::{AnthropicBatch, BatchItem, BatchOutcome};
 use dam_ai::enrich::{Brief, TermOffer};
-use dam_ai::model::{ModelError, Part};
+use dam_ai::model::Part;
 use dam_db::TenantConn;
 use dam_db::ai_credentials::Provider;
 use dam_db::enrichment::{self, Cost, Outcome};
@@ -223,7 +223,6 @@ pub async fn submit(
         Err(error) => {
             // Every run opened for this batch has to be closed, or the work list thinks they are in flight
             // forever and the library never finishes.
-            let transient = error.is_transient();
             let mut conn = TenantConn::begin(global, slug).await?;
             for run_id in &run_ids {
                 enrichment::finish_run(
@@ -238,11 +237,7 @@ pub async fn submit(
                 .await?;
             }
             conn.commit().await?;
-            Err(if transient {
-                Error::Transient(error.to_string())
-            } else {
-                Error::Permanent(error.to_string())
-            })
+            Err(Error::from(error))
         }
     }
 }
@@ -315,7 +310,7 @@ pub async fn collect(
             .unwrap_or_else(|| credential.default_model.clone()),
     );
 
-    let status = batch.poll(batch_id).await.map_err(from_model_error)?;
+    let status = batch.poll(batch_id).await.map_err(Error::from)?;
     if !status.is_ended() {
         return Ok(Collected::Waiting {
             finished: status.finished(),
@@ -323,7 +318,7 @@ pub async fn collect(
         });
     }
 
-    let results = batch.results(batch_id).await.map_err(from_model_error)?;
+    let results = batch.results(batch_id).await.map_err(Error::from)?;
     let by_custom_id: std::collections::HashMap<&str, &BatchOutcome> = results
         .iter()
         .map(|result| (result.custom_id.as_str(), &result.outcome))
@@ -524,13 +519,4 @@ async fn close_open(
         .await?;
     }
     Ok(())
-}
-
-/// A provider error, as the queue reads it.
-fn from_model_error(error: ModelError) -> Error {
-    if error.is_transient() {
-        Error::Transient(error.to_string())
-    } else {
-        Error::Permanent(error.to_string())
-    }
 }
