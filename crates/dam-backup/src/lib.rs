@@ -35,8 +35,10 @@
 
 use chrono::{DateTime, Utc};
 use dam_core::TenantSlug;
-use dam_store::{BlobStore, Key};
+use dam_store::resumable::PartRecord;
+use dam_store::{BlobStore, Key, ResumableStore};
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt as _;
 
 pub mod state;
 pub mod tools;
@@ -73,6 +75,15 @@ type Result<T> = std::result::Result<T, Error>;
 /// read is not a backup you can restore from during an incident.
 const PREFIX: &str = "backups";
 
+/// The most of a dump held in memory at once on its way to the store.
+///
+/// A dump is the size of a tenant's metadata, which for a large library is gigabytes, and it used to be read
+/// whole into memory and uploaded with one `put`, then downloaded whole for the drill. Now it goes up as
+/// multipart parts of this size and comes down through `BlobStore::download`'s window, so a backup run holds
+/// the same few megabytes whatever the tenant's size. Above S3's 5 MiB part minimum, and the same as
+/// `dam_store::DOWNLOAD_WINDOW` so the two directions hold the same amount.
+pub const UPLOAD_PART: usize = 8 * 1024 * 1024;
+
 /// One completed backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backup {
@@ -95,7 +106,7 @@ pub struct Backup {
 /// time anybody notices.
 pub async fn backup_tenant(
     global: &sqlx::PgPool,
-    store: &dyn BlobStore,
+    store: &dyn ResumableStore,
     tools: &tools::Toolchain,
     database_url: &str,
     slug: &TenantSlug,
@@ -125,17 +136,10 @@ pub async fn backup_tenant(
         });
     }
 
-    let body = tokio::fs::read(&dump).await?;
-    let bytes = body.len() as u64;
     let key = dump_key(slug, now, asset_count);
-    store
-        .put(
-            &Key::new(key.clone())?,
-            bytes::Bytes::from(body),
-            dam_core::StorageClass::Standard,
-        )
-        .await?;
+    let uploaded = upload_file(store, &Key::new(key.clone())?, &dump).await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
+    let bytes = uploaded?;
 
     state::record_backup(global, slug, now, bytes).await?;
     tracing::info!(slug = %slug.as_str(), %key, bytes, asset_count, "tenant backed up");
@@ -188,17 +192,31 @@ pub async fn restore_drill(
 
     let dir = tempdir()?;
     let dump = dir.join("restore.dump");
-    let body = match store.get(&Key::new(latest.clone())?, None).await? {
-        dam_store::GetOutcome::Bytes(bytes) => bytes,
-        dam_store::GetOutcome::NotAvailable(ticket) => {
+    // Through `download`, a window at a time, rather than `get`, which returns the whole dump as one buffer.
+    let downloaded = async {
+        let mut file = tokio::fs::File::create(&dump).await?;
+        Ok::<_, Error>(
+            store
+                .download(&Key::new(latest.clone())?, &mut file)
+                .await?,
+        )
+    }
+    .await;
+    match downloaded {
+        Ok(dam_store::Downloaded::Written(_)) => {}
+        Ok(dam_store::Downloaded::NotAvailable(ticket)) => {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
             return Err(Error::DrillFailed(format!(
                 "the backup is in {} and needs a restore before it can be read — a backup you cannot read \
                  during an incident is not a backup",
                 ticket.class
             )));
         }
-    };
-    tokio::fs::write(&dump, &body).await?;
+        Err(error) => {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(error);
+        }
+    }
 
     let started = now;
     // `--no-owner`, and into a renamed schema: the dump names `t_slug`, so the restore is filtered and the
@@ -232,6 +250,60 @@ pub async fn restore_drill(
         expected_assets,
         duration_seconds,
     })
+}
+
+/// Uploads a local file in parts of [`UPLOAD_PART`], and returns its size.
+///
+/// A file that fits in one part is one `put`, because a multipart upload of one small part is three requests
+/// where one will do. Anything larger is a multipart upload, aborted if any part fails so that no orphaned
+/// parts accrue storage charges.
+async fn upload_file(store: &dyn ResumableStore, key: &Key, path: &Path) -> Result<u64> {
+    let size = tokio::fs::metadata(path).await?.len();
+    let class = dam_core::StorageClass::Standard;
+    let mut file = tokio::fs::File::open(path).await?;
+
+    if size <= UPLOAD_PART as u64 {
+        let mut body = Vec::with_capacity(usize::try_from(size).unwrap_or(UPLOAD_PART));
+        file.read_to_end(&mut body).await?;
+        store.put(key, bytes::Bytes::from(body), class).await?;
+        return Ok(size);
+    }
+
+    let upload_id = store.begin_resumable(key, class).await?;
+    let uploaded = async {
+        let mut parts = Vec::new();
+        let mut sent = 0u64;
+        loop {
+            let mut part = Vec::with_capacity(UPLOAD_PART);
+            (&mut file)
+                .take(UPLOAD_PART as u64)
+                .read_to_end(&mut part)
+                .await?;
+            if part.is_empty() {
+                break;
+            }
+            let number = i32::try_from(parts.len() + 1).map_err(|_| {
+                Error::Store(dam_store::Error::Backend(format!(
+                    "{key}: more parts than a multipart upload allows"
+                )))
+            })?;
+            sent += part.len() as u64;
+            let etag = store
+                .upload_resumable_part(key, &upload_id, number, bytes::Bytes::from(part))
+                .await?;
+            parts.push(PartRecord { number, etag });
+        }
+        store.finish_resumable(key, &upload_id, &parts).await?;
+        Ok(sent)
+    }
+    .await;
+
+    if uploaded.is_err()
+        && let Err(error) = store.abort_resumable(key, &upload_id).await
+    {
+        tracing::warn!(%error, %key, "aborting a failed backup upload; its parts are left for the bucket's lifecycle rule");
+    }
+    uploaded
 }
 
 /// Replays a dump into `scratch` and counts what arrived.

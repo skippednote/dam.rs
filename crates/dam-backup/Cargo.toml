@@ -20,6 +20,8 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# For the recording store in `tests/bounded_reads.rs`, which implements `BlobStore`.
+async-trait = { workspace = true }
 blake3 = { workspace = true }
 dam-db = { path = "../dam-db", features = ["testing"] }
 dam-store = { path = "../dam-store", features = ["testing"] }
