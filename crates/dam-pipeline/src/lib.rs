@@ -47,6 +47,18 @@ pub enum Error {
     #[error("transient: {0}")]
     Transient(String),
 
+    /// A model provider is rate limiting. Retrying will work, but not before the provider says so.
+    ///
+    /// Not [`Error::Transient`], because the queue's own backoff is the wrong clock for it: 2, 4, 8, 16 seconds
+    /// spends five attempts in half a minute against a provider that asked for a minute, and the job goes dead
+    /// while the throttle it is waiting out is still in force. The worker defers it instead (`worker::fail`).
+    #[error("rate limited: {message}")]
+    RateLimited {
+        /// The provider's own hint (`Retry-After`), when it gave one.
+        retry_after: Option<std::time::Duration>,
+        message: String,
+    },
+
     #[error("database: {0}")]
     Db(#[from] dam_db::Error),
 
@@ -72,3 +84,18 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<dam_ai::model::ModelError> for Error {
+    /// A provider error, as the queue reads it. One place, so a stage cannot flatten a rate limit into an ordinary
+    /// transient failure and lose the provider's retry hint, which is what every stage that called a model did.
+    fn from(error: dam_ai::model::ModelError) -> Self {
+        match error {
+            dam_ai::model::ModelError::RateLimited(seconds) => Self::RateLimited {
+                retry_after: seconds.map(std::time::Duration::from_secs),
+                message: error.to_string(),
+            },
+            error if error.is_transient() => Self::Transient(error.to_string()),
+            error => Self::Permanent(error.to_string()),
+        }
+    }
+}

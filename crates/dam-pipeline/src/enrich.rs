@@ -258,7 +258,6 @@ pub async fn asset(
             });
         }
         Err(error) => {
-            let transient = error.is_transient();
             let mut conn = TenantConn::begin(global, slug).await?;
             enrichment::finish_run(
                 conn.executor(),
@@ -271,11 +270,7 @@ pub async fn asset(
             )
             .await?;
             conn.commit().await?;
-            return Err(if transient {
-                Error::Transient(error.to_string())
-            } else {
-                Error::Permanent(error.to_string())
-            });
+            return Err(Error::from(error));
         }
     };
 

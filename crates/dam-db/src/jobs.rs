@@ -372,6 +372,45 @@ pub async fn fail(pool: &PgPool, id: Uuid, error: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Puts a running job back in the queue to run after `delay`, without spending the attempt its claim took.
+///
+/// For a failure that is somebody else's schedule rather than this job's fault: a provider that answered 429
+/// and said when to come back. [`fail`] would charge an attempt and back off on its own clock, so a throttle that
+/// outlasts half a minute of 2, 4, 8, 16 second retries would dead-letter work that only had to wait.
+///
+/// Bounded by the job's age, not by a count, so a provider that never stops refusing still ends in `dead`: once
+/// the job is older than `max_age` this does nothing and returns `false`, and the caller records an ordinary
+/// failure, which spends attempts as usual. A count would need a column; the age is already on the row.
+///
+/// # Errors
+/// Any database failure.
+pub async fn defer(
+    pool: &PgPool,
+    id: Uuid,
+    delay: Duration,
+    max_age: Duration,
+    error: &str,
+) -> Result<bool, Error> {
+    let result = sqlx::query(
+        "UPDATE dam_global.jobs \
+         SET state = 'queued', \
+             attempts = greatest(attempts - 1, 0), \
+             locked_by = NULL, \
+             lease_expires_at = NULL, \
+             last_error = $4, \
+             run_after = now() + make_interval(secs => $2), \
+             updated_at = now() \
+         WHERE id = $1 AND state = 'running' AND created_at > now() - make_interval(secs => $3)",
+    )
+    .bind(id)
+    .bind(delay.as_secs_f64())
+    .bind(max_age.as_secs_f64())
+    .bind(error)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Whether a job with this dedupe key has already run out of attempts and died.
 ///
 /// The abandoned-upload sweep needs this. Its dedupe key stops a *second live* job while one is queued or

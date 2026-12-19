@@ -231,7 +231,37 @@ pub async fn run(context: &Context, shutdown: impl std::future::Future<Output = 
     }
 }
 
-/// Records a failure, forcing a permanent one to its final attempt.
+/// How long a rate-limited job waits when the provider gave no `Retry-After`.
+///
+/// A minute: the usual window of a per-minute rate limit, which is what most 429s are.
+pub const RATE_LIMITED_DEFAULT: Duration = Duration::from_secs(60);
+
+/// The longest a rate-limited job is deferred at once, whatever the provider asked for.
+///
+/// A `Retry-After` of hours is a quota that resets daily, or a provider being careless. Fifteen minutes keeps the
+/// job from disappearing for the whole of it, so work resumes soon after the provider does; the cost is a call
+/// every fifteen minutes that is refused again.
+pub const RATE_LIMITED_MAX_DELAY: Duration = Duration::from_secs(15 * 60);
+
+/// How long a job may keep being deferred for rate limiting before it is failed the ordinary way.
+///
+/// Deferral does not spend attempts, so without a bound a provider that refuses forever (a revoked quota, an
+/// account the provider has throttled to nothing) would keep the job queued forever too, out of sight of the
+/// dead-letter alert. A day covers a daily quota resetting. After it, the job spends its attempts and goes dead,
+/// where the dead-letter alert sees it.
+pub const RATE_LIMITED_FOR_AT_MOST: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The provider's hint, or the default, kept between a second and [`RATE_LIMITED_MAX_DELAY`].
+///
+/// The floor because `Retry-After: 0` from a provider that is still refusing would otherwise be a hot loop.
+pub fn rate_limit_delay(retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or(RATE_LIMITED_DEFAULT)
+        .clamp(Duration::from_secs(1), RATE_LIMITED_MAX_DELAY)
+}
+
+/// Records a failure, forcing a permanent one to its final attempt and deferring a rate-limited one without
+/// spending an attempt.
 ///
 /// The queue counts attempts and backs off; it has no way to know that a malformed file will still be
 /// malformed in four minutes. Collapsing the remaining attempts is what turns "retry five times over twenty
@@ -253,6 +283,23 @@ async fn fail(
     job: &Job,
     error: &Error,
 ) -> std::result::Result<(), dam_db::Error> {
+    if let Error::RateLimited { retry_after, .. } = error {
+        let delay = rate_limit_delay(*retry_after);
+        if jobs::defer(
+            &context.global,
+            job.id,
+            delay,
+            RATE_LIMITED_FOR_AT_MOST,
+            &error.to_string(),
+        )
+        .await?
+        {
+            tracing::info!(id = %job.id, kind = job.kind, delay_secs = delay.as_secs(), "rate limited; deferred");
+            return Ok(());
+        }
+        // Older than the bound: the provider has refused for a day, and the job takes the ordinary path below,
+        // spending attempts until it goes dead where somebody will see it.
+    }
     if !error.is_transient() {
         sqlx::query("UPDATE dam_global.jobs SET attempts = max_attempts WHERE id = $1")
             .bind(job.id)

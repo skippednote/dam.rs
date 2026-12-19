@@ -538,6 +538,18 @@ async fn a_rejected_key_fails_permanently_and_a_throttle_does_not() {
     )]));
     let error = run(&f, throttled).await.expect_err("a throttle");
     assert!(error.is_transient(), "{error}");
+    // And it keeps the provider's hint, which the worker defers by. Flattened into `Transient`, the job retried
+    // on the queue's 2^n-second clock and went dead in half a minute.
+    assert!(
+        matches!(
+            error,
+            dam_pipeline::Error::RateLimited {
+                retry_after: Some(after),
+                ..
+            } if after == std::time::Duration::from_secs(30)
+        ),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
