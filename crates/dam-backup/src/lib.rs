@@ -11,7 +11,7 @@
 //! ## What this owns, and what it does not
 //!
 //! It owns the parts that are *per tenant*, which is the whole D2 argument: a logical dump of one tenant's
-//! schema, an index snapshot, a restore into a scratch schema to prove the dump is real, and the bookkeeping
+//! schema, an index snapshot, a restore into a scratch database to prove the dump is real, and the bookkeeping
 //! that records when that last happened and how long it took.
 //!
 //! It does not own WAL archiving, point-in-time recovery, S3 versioning or cross-region replication. Those are
@@ -26,12 +26,12 @@
 //! all. The cost is that a logical dump is a point in time with no WAL to roll forward from, which is exactly
 //! why this is the *complement* to PITR rather than a replacement for it.
 //!
-//! ## The drill restores into a scratch schema
+//! ## The drill restores into a scratch database
 //!
-//! Never over the live one. A drill that could damage the thing it is verifying is a drill nobody runs on
-//! production, and a DR mechanism nobody exercises is the state this module exists to leave behind. The
-//! scratch schema is dropped afterwards whether the drill passed or failed — a failed drill leaving debris
-//! behind would make the second attempt fail for a different reason.
+//! Never over the live schema, and never by touching it at all. A drill that could damage the thing it is
+//! verifying is a drill nobody runs on production, and a DR mechanism nobody exercises is the state this module
+//! exists to leave behind. The scratch database is dropped afterwards whether the drill passed or failed — a
+//! failed drill leaving debris behind would make the second attempt fail for a different reason.
 
 use chrono::{DateTime, Utc};
 use dam_core::TenantSlug;
@@ -162,10 +162,13 @@ pub struct Drill {
     pub duration_seconds: i64,
 }
 
-/// Restores the most recent backup into a scratch schema and checks it against what was recorded.
+/// Restores the most recent backup into a scratch database and checks it against what was recorded.
 ///
 /// This is the function that earns `last_verified_restore_at`. It is deliberately the only thing that writes
 /// that column.
+///
+/// The live database is only read: the extension list (see [`scratch_database`]) and nothing else. The tenant
+/// keeps serving reads and writes for the whole drill.
 pub async fn restore_drill(
     global: &sqlx::PgPool,
     store: &dyn BlobStore,
@@ -181,10 +184,13 @@ pub async fn restore_drill(
         })?;
     let expected_assets = assets_in_key(&latest);
 
-    let scratch = format!("drill_{}", slug.as_str());
-    // Dropped first as well as last: a previous drill killed mid-restore leaves a partial schema, and a
+    let live_database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(global)
+        .await?;
+    let scratch = scratch_name(&live_database, slug);
+    // Dropped first as well as last: a previous drill killed mid-restore leaves a partial database, and a
     // restore into it would fail on the first conflicting object rather than on anything meaningful.
-    drop_schema(global, &scratch).await?;
+    drop_database(global, &scratch).await?;
 
     let dir = tempdir()?;
     let dump = dir.join("restore.dump");
@@ -201,14 +207,13 @@ pub async fn restore_drill(
     tokio::fs::write(&dump, &body).await?;
 
     let started = now;
-    // `--no-owner`, and into a renamed schema: the dump names `t_slug`, so the restore is filtered and the
-    // objects are moved by rewriting the search path at restore time. `pg_restore` cannot rename a schema, so
-    // the schema is created and the dump replayed with `--schema` filtering — see `replay_into`.
-    let restored_assets = replay_into(global, tools, database_url, &dump, slug, &scratch).await?;
+    let restored = replay_into(global, tools, database_url, &dump, slug, &scratch).await;
     let duration_seconds = (Utc::now() - started).num_seconds().max(0);
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    drop_schema(global, &scratch).await?;
+    // On the error path too, which is why the replay's result is held rather than `?`-ed above.
+    drop_database(global, &scratch).await?;
+    let restored_assets = restored?;
 
     if restored_assets != expected_assets {
         return Err(Error::DrillFailed(format!(
@@ -234,12 +239,24 @@ pub async fn restore_drill(
     })
 }
 
-/// Replays a dump into `scratch` and counts what arrived.
+/// Replays a dump into the database `scratch`, which it creates, and counts what arrived.
 ///
-/// The dump's objects are named for the tenant schema it came from, so the restore renames by creating the
-/// scratch schema, restoring into the original name inside a transaction-scoped rename, and moving it. Done
-/// with SQL rather than by editing the dump, because rewriting a custom-format archive is not something to
-/// attempt during an incident.
+/// ## Why a database and not a schema next to the live one
+///
+/// The dump's objects are named for the schema they came from, `t_<slug>`, and `pg_restore` cannot rename a
+/// schema on the way in. Restoring into the live database therefore means restoring into the live *name*,
+/// which means moving the live schema out of the way first — and for the length of the restore every request
+/// for that tenant resolves `t_<slug>` to a half-built copy: reads see a partial tenant, and writes land in a
+/// copy that is about to be dropped. A drill that can lose a customer's writes is a drill nobody can run on a
+/// tenant that is serving traffic, which is every tenant worth verifying.
+///
+/// A second database is the only place where the dump can keep its own name and still not be the live
+/// tenant: nothing that serves traffic connects to it, so there is no rename, no window, and nothing to put
+/// back on the error path. Rewriting the names in the restore script instead was rejected because a name the
+/// rewrite missed would be a statement run against the live schema.
+///
+/// The cost is `CREATEDB` for the role the drill connects as — the same role that already needs to read every
+/// tenant schema for `pg_dump`.
 async fn replay_into(
     global: &sqlx::PgPool,
     tools: &tools::Toolchain,
@@ -249,56 +266,109 @@ async fn replay_into(
     scratch: &str,
 ) -> Result<i64> {
     let original = format!("t_{}", slug.as_str());
+    let scratch_url = scratch_database(global, database_url, scratch).await?;
 
-    // The live schema is moved aside, the dump restored into its own name, and the two swapped back. Every
-    // step is a rename, which is a catalogue update rather than a data copy — so a drill on a large tenant
-    // costs the restore and nothing else.
-    //
-    // The alternative — restoring over the live schema — is what makes a drill dangerous, and a dangerous
-    // drill is one that never runs on the data that matters.
-    let aside = format!("live_{}", slug.as_str());
-    drop_schema(global, &aside).await?;
-    rename_schema(global, &original, &aside).await?;
-
-    let restored = async {
-        let output = tokio::process::Command::new(tools.pg_restore())
-            .arg("--no-owner")
-            .arg("--no-privileges")
-            .arg("--exit-on-error")
-            .arg(format!("--dbname={database_url}"))
-            .arg(dump.as_os_str())
-            .output()
-            .await?;
-        if !output.status.success() {
-            return Err(Error::Refused {
-                tool: "pg_restore",
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            });
-        }
-        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            r#"SELECT count(*) FROM "{original}".assets WHERE deleted_at IS NULL"#
-        )))
-        .fetch_one(global)
+    let output = tokio::process::Command::new(tools.pg_restore())
+        .arg("--no-owner")
+        .arg("--no-privileges")
+        .arg("--exit-on-error")
+        .arg(format!("--dbname={scratch_url}"))
+        .arg(dump.as_os_str())
+        .output()
         .await?;
-        // The restored copy becomes the scratch schema, so the swap-back below finds the name free.
-        rename_schema(global, &original, scratch).await?;
-        Ok(count)
+    if !output.status.success() {
+        return Err(Error::Refused {
+            tool: "pg_restore",
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
     }
-    .await;
 
-    // The live schema goes back whatever happened above. This is the step that must not be skipped on the
-    // error path, which is why it is not written as `?` on the line before it.
-    rename_schema(global, &aside, &original).await?;
-
-    restored
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&scratch_url).await?;
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        r#"SELECT count(*) FROM "{}".assets WHERE deleted_at IS NULL"#,
+        safe_identifier(&original)?
+    )))
+    .fetch_one(&mut conn)
+    .await?;
+    // Closed before the caller drops the database, which refuses while anything is connected to it.
+    sqlx::Connection::close(conn).await?;
+    Ok(count)
 }
 
-/// Every schema name this module builds, checked before it reaches DDL.
+/// Creates the scratch database with the live database's extensions, and returns a URL for it.
+///
+/// The extensions because a tenant schema's columns are typed with them (`extensions.vector`,
+/// `extensions.ltree`), and a dump of one schema carries the columns but not the extensions. Copied from the
+/// live database rather than listed here, so a migration that adds one does not break the drill.
+async fn scratch_database(
+    global: &sqlx::PgPool,
+    database_url: &str,
+    scratch: &str,
+) -> Result<String> {
+    let scratch = safe_identifier(scratch)?;
+    let extensions: Vec<(String, String)> = sqlx::query_as(
+        "SELECT e.extname::text, n.nspname::text \
+         FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace \
+         WHERE e.extname <> 'plpgsql' ORDER BY e.extname",
+    )
+    .fetch_all(global)
+    .await?;
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{scratch}""#
+    )))
+    .execute(global)
+    .await?;
+
+    let mut url = url::Url::parse(database_url)
+        .map_err(|error| Error::DrillFailed(format!("the database URL does not parse: {error}")))?;
+    url.set_path(&format!("/{scratch}"));
+    let url = url.to_string();
+
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&url).await?;
+    for (extension, schema) in &extensions {
+        // Quoted with `quote_ident` by the server rather than checked here: extension names are not ours to
+        // constrain (`uuid-ossp` has a hyphen), and they come from the catalogue, not from a request.
+        let ddl: String = sqlx::query_scalar(
+            "SELECT format('CREATE SCHEMA IF NOT EXISTS %I; CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I', \
+                           $2::text, $1::text, $2::text)",
+        )
+        .bind(extension)
+        .bind(schema)
+        .fetch_one(&mut conn)
+        .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
+            .execute(&mut conn)
+            .await?;
+    }
+    sqlx::Connection::close(conn).await?;
+    Ok(url)
+}
+
+/// The scratch database for one tenant's drill on one live database.
+///
+/// Deterministic, so a drill killed half-way leaves debris the next drill knows to drop. Keyed by the live
+/// database as well as the slug because one server can hold several deployments' databases — every test
+/// suite on a shared server is one — and two drills of `acme` against different databases must not drop each
+/// other's restore. A hash rather than the name itself because the identifier limit is 63 bytes and a slug
+/// can already be 39 of them.
+pub fn scratch_name(live_database: &str, slug: &TenantSlug) -> String {
+    // FNV-1a: stable across Rust releases, unlike `DefaultHasher`, which matters for a name a later build has
+    // to find again.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in live_database.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("drill_{}_{hash:016x}", slug.as_str())
+}
+
+/// Every schema and database name this module builds, checked before it reaches DDL.
 ///
 /// The same shape `dam_db::migrate` enforces, and for the same reason: the names here are composed from a
-/// `TenantSlug` (already validated) plus a fixed prefix, so this is belt-and-braces — but a helper that
+/// `TenantSlug` (already validated) plus a fixed prefix and a hex hash, so this is belt-and-braces — but a helper that
 /// asserts SQL is safe should be the one place that has actually checked.
-fn safe_schema(name: &str) -> Result<&str> {
+fn safe_identifier(name: &str) -> Result<&str> {
     let ok = !name.is_empty()
         && name.len() <= 63
         && name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -309,25 +379,17 @@ fn safe_schema(name: &str) -> Result<&str> {
         Ok(name)
     } else {
         Err(Error::DrillFailed(format!(
-            "{name:?} is not a usable schema name"
+            "{name:?} is not a usable identifier"
         )))
     }
 }
 
-async fn rename_schema(global: &sqlx::PgPool, from: &str, to: &str) -> Result<()> {
-    let (from, to) = (safe_schema(from)?, safe_schema(to)?);
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        r#"ALTER SCHEMA "{from}" RENAME TO "{to}""#
-    )))
-    .execute(global)
-    .await?;
-    Ok(())
-}
-
-async fn drop_schema(global: &sqlx::PgPool, schema: &str) -> Result<()> {
-    let schema = safe_schema(schema)?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#
+async fn drop_database(global: &sqlx::PgPool, database: &str) -> Result<()> {
+    let database = safe_identifier(database)?;
+    // `FORCE`, because a drill that died mid-restore can leave a `pg_restore` connection behind, and a drop
+    // that waits on it makes every later drill fail for a reason unrelated to the backup.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
     )))
     .execute(global)
     .await?;

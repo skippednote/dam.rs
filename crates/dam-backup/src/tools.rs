@@ -44,7 +44,9 @@ impl Toolchain {
         Self::from_dir(found.parent().unwrap_or(Path::new(".")))
     }
 
-    fn from_dir(dir: &Path) -> Result<Self> {
+    /// The binaries in `dir`, version-checked. What `DAMRS_PG_BIN` resolves to; public so a caller that knows
+    /// where they are need not go through the environment.
+    pub fn from_dir(dir: &Path) -> Result<Self> {
         let pg_dump = dir.join("pg_dump");
         let pg_restore = dir.join("pg_restore");
         for binary in [&pg_dump, &pg_restore] {

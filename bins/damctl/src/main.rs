@@ -143,7 +143,7 @@ enum Command {
         #[arg(long)]
         tenant: Option<String>,
     },
-    /// Restore the latest backup into a scratch schema and check it (§17, G11).
+    /// Restore the latest backup into a scratch database and check it (§17, G11).
     ///
     /// The only thing that writes `dr_state.last_verified_restore_at`, because §17's argument is that "the gap
     /// between 'we take backups' and 'we have restored one' is where DR plans fail". A successful backup must

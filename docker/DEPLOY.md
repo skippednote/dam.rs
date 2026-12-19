@@ -309,14 +309,15 @@ docker run --rm damrs:TAG damctl dr-report                   # exits non-zero if
 backup into Glacier. Backups accumulate rather than overwrite: a corruption found on Thursday needs Tuesday's
 copy.
 
-`restore-drill` downloads the latest, replays it into a scratch schema, counts the assets against the number
-recorded in the key, and drops the scratch schema — then writes `dr_state.last_verified_restore_at`. It is the
+`restore-drill` downloads the latest, replays it into a scratch database, counts the assets against the number
+recorded in the key, and drops the scratch database — then writes `dr_state.last_verified_restore_at`. It is the
 only thing that writes that column. A successful backup deliberately does not, because §17's whole argument is
 that the gap between "we take backups" and "we have restored one" is where DR plans fail.
 
-The live schema is renamed aside and back rather than restored over, so a drill cannot damage the thing it is
-verifying — a dangerous drill is one nobody runs on the data that matters. Verified against a 185-asset
-tenant: restored, counted, live schema intact, no leftover schemas.
+The scratch database is a separate database on the same server, created with the live database's extensions,
+so the live schema is never renamed or restored over and the tenant keeps serving reads and writes during the
+drill — a dangerous drill is one nobody runs on the data that matters. The role `DAMRS_DATABASE__URL` names
+needs `CREATEDB` for it.
 
 `dr-report` exits non-zero while any tenant has never been verified, so it works as a check rather than only
 as something to read.

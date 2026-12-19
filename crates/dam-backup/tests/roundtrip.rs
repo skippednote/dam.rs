@@ -28,6 +28,8 @@ struct Fixture {
     store: FakeS3Store,
     tools: dam_backup::tools::Toolchain,
     slug: TenantSlug,
+    /// The live database's name, which the drill's scratch database is named from.
+    database: String,
 }
 
 async fn fixture() -> Option<Fixture> {
@@ -59,6 +61,7 @@ async fn fixture() -> Option<Fixture> {
     .expect("tenant row");
 
     Some(Fixture {
+        database: pg.database().to_owned(),
         _pg: pg,
         global,
         tenant,
@@ -126,7 +129,7 @@ async fn a_backup_can_be_restored_and_the_drill_proves_it() {
         "taking a backup must never claim a restore was verified — that is the gap §17 is about",
     );
 
-    // The drill: a real restore of that dump, into a scratch schema, counted.
+    // The drill: a real restore of that dump, into a scratch database, counted.
     let drill = dam_backup::restore_drill(&f.global, &f.store, &f.tools, &f.url, &f.slug, now())
         .await
         .expect("drill");
@@ -152,13 +155,11 @@ async fn a_backup_can_be_restored_and_the_drill_proves_it() {
         .await
         .expect("the live schema still answers");
     assert_eq!(live, 7);
-    let leftovers: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM information_schema.schemata \
-         WHERE schema_name IN ('drill_acme', 'live_acme')",
-    )
-    .fetch_one(&f.global)
-    .await
-    .expect("schemata");
+    let leftovers: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_database WHERE datname = $1")
+        .bind(dam_backup::scratch_name(&f.database, &f.slug))
+        .fetch_one(&f.global)
+        .await
+        .expect("pg_database");
     assert_eq!(leftovers, 0, "the drill cleans up after itself");
 }
 
@@ -259,4 +260,84 @@ async fn the_report_puts_the_unverified_first() {
         rows[1].verified_restore_duration_s.is_some(),
         "measured, not configured"
     );
+}
+
+/// A drill runs against a tenant that is serving traffic, so it must never be visible to that traffic.
+///
+/// The first version renamed the live schema aside and restored into its name. For the length of the restore,
+/// every request for the tenant read a half-built copy, and every write landed in that copy and was dropped
+/// with it. Nothing caught it because every other case here drills a tenant nobody is using.
+///
+/// So this one uses the tenant mid-drill, at the moment that matters: `pg_restore` is wrapped in a script that
+/// runs the real restore and then, before the drill counts and cleans up, reads and writes the tenant the
+/// way a request would — through the live database, by the tenant's own schema name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_drill_does_not_touch_the_live_tenant_and_writes_during_it_survive() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(f) = fixture().await else { return };
+    let real = f.tools.pg_restore().to_path_buf();
+    let bin = real.parent().expect("a directory").to_path_buf();
+    let psql = bin.join("psql");
+    if !psql.exists() {
+        println!(
+            "SKIPPING the live-traffic drill: no psql beside {}",
+            real.display()
+        );
+        return;
+    }
+
+    for n in 0..4 {
+        asset(&f, &format!("before-{n}")).await;
+    }
+    dam_backup::backup_tenant(&f.global, &f.store, &f.tools, &f.url, &f.slug, now())
+        .await
+        .expect("backup");
+    // After the backup, so the live tenant (5) and the backup (4) differ, and a read of the live name that is
+    // answered by the restored copy says so.
+    asset(&f, "after-backup").await;
+
+    let tools_dir =
+        std::env::temp_dir().join(format!("damrs-drill-tools-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&tools_dir).expect("tools dir");
+    std::os::unix::fs::symlink(f.tools.pg_dump(), tools_dir.join("pg_dump")).expect("pg_dump");
+    let seen = tools_dir.join("seen");
+    let script = format!(
+        "#!/bin/sh\n\
+         {real:?} \"$@\" || exit $?\n\
+         {psql:?} {url:?} -v ON_ERROR_STOP=1 -qAt \
+           -c 'SELECT count(*) FROM t_acme.assets WHERE deleted_at IS NULL' > {seen:?} || exit 1\n\
+         {psql:?} {url:?} -v ON_ERROR_STOP=1 -q \
+           -c \"INSERT INTO t_acme.assets (id, content_hash, filename, mime, bytes, version_group_id) \
+                VALUES (gen_random_uuid(), encode(sha256('during'), 'hex'), 'during.jpg', 'image/jpeg', 10, \
+                        gen_random_uuid())\" || exit 1\n",
+        url = f.url,
+    );
+    let wrapper = tools_dir.join("pg_restore");
+    std::fs::write(&wrapper, script).expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let tools = dam_backup::tools::Toolchain::from_dir(&tools_dir).expect("wrapped toolchain");
+
+    let drill =
+        dam_backup::restore_drill(&f.global, &f.store, &tools, &f.url, &f.slug, now()).await;
+
+    let seen = std::fs::read_to_string(&seen).expect("the wrapper ran");
+    assert_eq!(
+        seen.trim(),
+        "5",
+        "mid-drill, the tenant's own name must still be the live tenant, not the restored copy"
+    );
+    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM assets WHERE deleted_at IS NULL")
+        .fetch_one(&f.tenant)
+        .await
+        .expect("the live schema still answers");
+    assert_eq!(live, 6, "a write made during the drill must survive it");
+
+    let drill = drill.expect("the drill itself passes");
+    assert_eq!(
+        drill.restored_assets, 4,
+        "and it counted the backup, not the live tenant"
+    );
+    let _ = std::fs::remove_dir_all(&tools_dir);
 }
