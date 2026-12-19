@@ -701,6 +701,28 @@ async fn hydration_keeps_the_ranking_and_drops_what_the_caller_may_not_see() {
         vec![third, first],
         "the ranking survives and the inaccessible id is dropped"
     );
+    // The page a search draws, hydrated in one statement: the same ranking, the same refusal.
+    let hydrate = |ids: Vec<Uuid>| {
+        let pool = pool.clone();
+        async move {
+            assets::summaries_among(&pool, &access(Some(&[mine])), &ids)
+                .await
+                .expect("summaries")
+                .iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<Uuid>>()
+        }
+    };
+    assert_eq!(
+        hydrate(ranked.clone()).await,
+        vec![third, first],
+        "a page hydrates in rank order and without the inaccessible id"
+    );
+    assert_eq!(
+        hydrate(vec![first, third]).await,
+        vec![first, third],
+        "the order is the one given, not the table's"
+    );
 
     // A deleted asset the index has not caught up with is dropped by the same step.
     sqlx::query("UPDATE assets SET deleted_at = now() WHERE id = $1")
@@ -713,6 +735,11 @@ async fn hydration_keeps_the_ranking_and_drops_what_the_caller_may_not_see() {
             .await
             .expect("hydrate"),
         vec![first]
+    );
+    assert_eq!(hydrate(ranked.clone()).await, vec![first]);
+    assert!(
+        hydrate(vec![]).await.is_empty(),
+        "an empty page is an empty result, not an unfiltered query"
     );
 
     assert!(

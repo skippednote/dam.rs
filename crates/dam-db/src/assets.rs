@@ -523,6 +523,67 @@ where
         .collect())
 }
 
+/// The grid summaries of `ids` the caller may see, in the order given, in one statement.
+///
+/// The second half of a ranked search's hydration: [`visible_among`] decides which of the index's ids the
+/// caller may see and how many there are, and this draws the page cut from them. It used to be one
+/// [`detail`] per result, which is sixty statements for a sixty-row page and most of a search request's
+/// cost.
+///
+/// The order comes from `WITH ORDINALITY` over the bound array rather than from anything in the table,
+/// because the ranking *is* the order: a set query returns rows in whatever order the plan produces, and a
+/// sort by a column would throw away the ranker's work. The access predicate is applied here as well as in
+/// `visible_among`, exactly as `detail` applied it, so an asset deleted or moved out of the caller's groups
+/// between the two statements is dropped rather than drawn.
+pub async fn summaries_among<'e, E>(
+    executor: E,
+    predicate: &AccessPredicate,
+    ids: &[Uuid],
+) -> Result<Vec<Summary>, Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // `assets` is not aliased, for the reason `detail` gives: `push_asset_filter` writes `assets.`.
+    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(
+        "SELECT assets.id, assets.filename, assets.mime, assets.bytes, assets.width, assets.height, \
+                assets.rights_state, assets.provenance_state, assets.published_at, \
+                assets.legal_hold, \
+                placement.storage_class, placement.restore_state \
+         FROM unnest(",
+    );
+    builder.push_bind(ids.to_vec());
+    builder.push(
+        "::uuid[]) WITH ORDINALITY AS ranked(id, rank) JOIN assets ON assets.id = ranked.id ",
+    );
+    builder.push(WARMEST_PLACEMENT);
+    builder.push(" WHERE ");
+    crate::access::push_asset_filter(&mut builder, predicate)?;
+    builder.push(" ORDER BY ranked.rank");
+
+    let rows = builder.build().fetch_all(executor).await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Summary {
+                id: row.get("id"),
+                filename: row.get("filename"),
+                mime: row.get("mime"),
+                bytes: row.get("bytes"),
+                width: row.get("width"),
+                height: row.get("height"),
+                tier: tier_of(row)?,
+                rights_state: parse_rights(&row.get::<String, _>("rights_state"))?,
+                provenance_state: parse_provenance(&row.get::<String, _>("provenance_state"))?,
+                tag_confidence: None,
+                published_at: row.get("published_at"),
+                legal_hold: row.get("legal_hold"),
+            })
+        })
+        .collect()
+}
+
 fn parse_rights(raw: &str) -> Result<RightsState, Error> {
     raw.parse()
         .map_err(|_| Error::Inconsistent(format!("assets.rights_state holds {raw:?}")))

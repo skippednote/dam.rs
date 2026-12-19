@@ -75,12 +75,13 @@ const BUDGETS: &[Budget] = &[
         route: "grid page",
         statements: 15,
     },
-    // Target ≤ 5 (audit P2, P4). The grid's shape plus the plan reads (field definitions twice, aliases,
-    // category paths), the visibility re-check of the ranked ids, and then one `assets::detail` per result:
-    // 60 of the 78 are that N+1.
+    // Target ≤ 5 (audit P2, P4). Was 78, 60 of them one `assets::detail` per result; the page is now one
+    // statement (`assets::summaries_among`). What is left: authorisation (7), a second TenantConn (3), the
+    // plan reads (field definitions twice, aliases, category paths), the visibility re-check of the ranked
+    // ids, the engagement read, which have thumbnails, the page, and COMMIT.
     Budget {
         route: "search page",
-        statements: 78,
+        statements: 19,
     },
     // No separate audit target. Authorisation (7), a second TenantConn (3), the row, its renditions, its
     // engagement and COMMIT. Held so it cannot grow quietly.
