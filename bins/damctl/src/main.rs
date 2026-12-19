@@ -189,6 +189,23 @@ enum Command {
         min_ndcg: Option<f64>,
     },
 
+    /// Send dead jobs back to the queue with a fresh attempt budget, once whatever killed them is fixed.
+    ///
+    /// A dry run by default: it prints what would be requeued and changes nothing. `--confirm` does it. Dead
+    /// jobs whose work is already queued or running again are left dead, and of several dead copies of the same
+    /// work only the newest goes back, so this never trips the queue's dedupe index.
+    RequeueDead {
+        /// Only this tenant's jobs. Omit for every tenant, as after a fleet-wide provider outage.
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Only jobs of this kind (`enrich`, `derive`, ...).
+        #[arg(long)]
+        kind: Option<String>,
+        /// Requeue rather than report. Without it nothing is written.
+        #[arg(long)]
+        confirm: bool,
+    },
+
     /// Print the OpenAPI document, or write it to `openapi.json`.
     ///
     /// The document is checked in so the wire contract appears in review diffs, and the test suite
@@ -1358,6 +1375,49 @@ async fn main() -> anyhow::Result<()> {
                      starts; days before that are not recoverable — object_placements only knows what is \
                      stored now."
                 );
+            }
+        }
+
+        Command::RequeueDead {
+            tenant,
+            kind,
+            confirm,
+        } => {
+            let pool = connect(cfg.database.url.expose(), &cfg).await?;
+            let tenant_id: Option<uuid::Uuid> = match &tenant {
+                Some(slug) => Some(
+                    sqlx::query_scalar("SELECT id FROM dam_global.tenants WHERE slug = $1")
+                        .bind(slug)
+                        .fetch_optional(&pool)
+                        .await
+                        .context("looking up the tenant")?
+                        .ok_or_else(|| anyhow::anyhow!("no tenant {slug}"))?,
+                ),
+                None => None,
+            };
+            let filter = dam_db::jobs::DeadFilter { tenant_id, kind };
+            let result = dam_db::jobs::requeue_dead(&pool, &filter, confirm)
+                .await
+                .context("requeueing dead jobs")?;
+
+            let slugs: std::collections::HashMap<uuid::Uuid, String> =
+                sqlx::query_as::<_, (uuid::Uuid, String)>(
+                    "SELECT id, slug FROM dam_global.tenants",
+                )
+                .fetch_all(&pool)
+                .await
+                .context("listing tenants")?
+                .into_iter()
+                .collect();
+            println!("tenant\tkind\tjobs");
+            for (tenant_id, kind, count) in &result.by_kind {
+                let slug = slugs.get(tenant_id).map_or("?", String::as_str);
+                println!("{slug}\t{kind}\t{count}");
+            }
+            let verb = if confirm { "requeued" } else { "would requeue" };
+            println!("{verb} {}; left dead {}", result.total(), result.held_back);
+            if !confirm && result.total() > 0 {
+                println!("dry run: nothing was changed. Pass --confirm to requeue.");
             }
         }
 

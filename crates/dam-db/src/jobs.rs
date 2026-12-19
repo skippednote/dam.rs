@@ -405,6 +405,124 @@ pub async fn has_dead(
     Ok(found.is_some())
 }
 
+/// Which dead jobs [`requeue_dead`] touches. Every field narrows; the default is every dead job in the fleet.
+#[derive(Debug, Clone, Default)]
+pub struct DeadFilter {
+    pub tenant_id: Option<Uuid>,
+    pub kind: Option<String>,
+}
+
+/// What [`requeue_dead`] did, or would do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Requeued {
+    /// `(tenant_id, kind, count)` for the jobs sent back to the queue, ordered for printing.
+    pub by_kind: Vec<(Uuid, String, i64)>,
+    /// Dead jobs the filter matched that stay dead, because the same work is already queued or running, or
+    /// because a newer dead copy of it is the one requeued. See [`requeue_dead`].
+    pub held_back: i64,
+}
+
+impl Requeued {
+    /// How many jobs went back to the queue.
+    pub fn total(&self) -> i64 {
+        self.by_kind.iter().map(|(_, _, n)| n).sum()
+    }
+}
+
+/// The dead jobs that can go back to the queue without colliding with live work. `$1` is the tenant, `$2` the kind.
+///
+/// `jobs_dedupe_idx` is unique over `(tenant_id, kind, dedupe_key)` while a job is queued or running, so a dead
+/// job whose work has since been enqueued again would fail the whole statement on requeue, and so would two dead
+/// copies of the same work requeued together. The first is skipped, since that work is already happening; of the
+/// second only the newest copy goes back. Jobs without a dedupe key have no such constraint and all go back.
+macro_rules! requeueable {
+    () => {
+        "WITH eligible AS ( \
+             SELECT DISTINCT ON (d.tenant_id, d.kind, coalesce(d.dedupe_key, d.id::text)) d.id \
+             FROM dam_global.jobs d \
+             WHERE d.state = 'dead' \
+               AND ($1::uuid IS NULL OR d.tenant_id = $1) \
+               AND ($2::text IS NULL OR d.kind = $2) \
+               AND (d.dedupe_key IS NULL OR NOT EXISTS ( \
+                   SELECT 1 FROM dam_global.jobs live \
+                   WHERE live.tenant_id = d.tenant_id AND live.kind = d.kind \
+                     AND live.dedupe_key = d.dedupe_key AND live.state IN ('queued', 'running'))) \
+             ORDER BY d.tenant_id, d.kind, coalesce(d.dedupe_key, d.id::text), d.created_at DESC \
+         ) "
+    };
+}
+
+/// Sends dead jobs back to the queue with their attempts reset, or with `apply` false, reports what it would send.
+///
+/// For after the cause is fixed: a provider outage, a bad deploy, a missing credential. The queue dead-letters a
+/// job once its attempts are spent and nothing retries it again, so without this the only way back was hand-written
+/// SQL against `dam_global.jobs`. `last_error` is kept, so the row still says why it died the last time.
+///
+/// The dry run and the real run use the same statement inside one transaction, so the preview cannot disagree with
+/// what a requeue would do at that moment. Work enqueued between a dry run and the real run can change the answer;
+/// the real run reports what it did.
+///
+/// # Errors
+/// Any database failure. A job enqueued with the same dedupe key in the instant between this statement's check and
+/// its write fails the statement on the unique index, and nothing is requeued; running it again is safe.
+pub async fn requeue_dead(
+    pool: &PgPool,
+    filter: &DeadFilter,
+    apply: bool,
+) -> Result<Requeued, Error> {
+    let mut tx = pool.begin().await?;
+
+    let matched: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM dam_global.jobs \
+         WHERE state = 'dead' AND ($1::uuid IS NULL OR tenant_id = $1) AND ($2::text IS NULL OR kind = $2)",
+    )
+    .bind(filter.tenant_id)
+    .bind(filter.kind.as_deref())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let rows: Vec<(Uuid, String)> = if apply {
+        sqlx::query_as(concat!(
+            requeueable!(),
+            "UPDATE dam_global.jobs j \
+             SET state = 'queued', attempts = 0, run_after = now(), locked_by = NULL, \
+                 lease_expires_at = NULL, finished_at = NULL, updated_at = now() \
+             FROM eligible WHERE j.id = eligible.id AND j.state = 'dead' \
+             RETURNING j.tenant_id, j.kind"
+        ))
+    } else {
+        sqlx::query_as(concat!(
+            requeueable!(),
+            "SELECT j.tenant_id, j.kind FROM dam_global.jobs j JOIN eligible ON eligible.id = j.id"
+        ))
+    }
+    .bind(filter.tenant_id)
+    .bind(filter.kind.as_deref())
+    .fetch_all(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let mut by_kind: Vec<(Uuid, String, i64)> = Vec::new();
+    let mut sorted = rows;
+    sorted.sort();
+    for (tenant_id, kind) in sorted {
+        match by_kind.last_mut() {
+            Some((t, k, n)) if *t == tenant_id && *k == kind => *n += 1,
+            _ => by_kind.push((tenant_id, kind, 1)),
+        }
+    }
+    let requeued = Requeued {
+        by_kind,
+        held_back: 0,
+    };
+    let held_back = matched - requeued.total();
+    Ok(Requeued {
+        held_back,
+        ..requeued
+    })
+}
+
 /// Extends a lease. Only the holder may.
 ///
 /// The `locked_by` check is not paranoia: without it a worker that had its lease
