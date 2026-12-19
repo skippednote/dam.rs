@@ -16,9 +16,10 @@
 //! tenant an independent migration history for free.
 
 use crate::Error;
+use dam_core::TenantSlug;
 use sqlx::{
-    Connection, PgConnection,
-    migrate::Migrator,
+    Connection, PgConnection, PgPool,
+    migrate::{Migrate, Migrator},
     postgres::{PgConnectOptions, PgSslMode},
 };
 use std::str::FromStr;
@@ -86,14 +87,92 @@ pub async fn tenant(url: &str, schema: &str) -> Result<(), Error> {
     }
 
     let mut conn = connect_with_search_path(url, schema).await?;
+
+    // Take sqlx's migration lock before the timeouts below apply, so they bound the migration's own statements
+    // and not the wait for this lock. The lock is one advisory lock per database, shared by every tenant, so a
+    // provisioning that arrives during a fleet migration legitimately waits for the tenant in progress; under
+    // `lock_timeout` it would fail instead. Advisory locks are re-entrant per session, so the migrator's own
+    // `lock` below returns at once, and its `unlock` leaves the one taken here for the `unlock` after it.
+    conn.lock()
+        .await
+        .map_err(|e| Error::Migrate(format!("tenant {schema}: taking the migration lock: {e}")))?;
+    for set in MIGRATION_TIMEOUTS {
+        sqlx::query(set)
+            .execute(&mut conn)
+            .await
+            .map_err(|e| Error::Migrate(format!("tenant {schema}: {set}: {e}")))?;
+    }
     TENANT
         .run(&mut conn)
         .await
         .map_err(|e| Error::Migrate(format!("tenant {schema}: {e}")))?;
+    conn.unlock().await.map_err(|e| {
+        Error::Migrate(format!(
+            "tenant {schema}: releasing the migration lock: {e}"
+        ))
+    })?;
     conn.close()
         .await
         .map_err(|e| Error::Migrate(format!("closing tenant connection: {e}")))?;
     Ok(())
+}
+
+/// Bounds on a tenant migration's statements, set for the session the migration runs on.
+///
+/// `lock_timeout` because a tenant migration runs against a live schema. An `ALTER TABLE` that waits behind a
+/// long-running query does not wait alone: every query on that table queues behind the `ALTER`, so one slow
+/// export becomes an outage of that tenant for as long as the migration waits. Five seconds, then the
+/// migration fails and rolls back, the tenant is marked `migration_failed`, and the next run retries it (see
+/// [`provisioned_tenant`]).
+///
+/// `statement_timeout` as a ceiling rather than a budget. A migration that backfills or indexes a large table
+/// can take minutes, and failing those would make the migration impossible to apply. Ten minutes stops one that
+/// is never going to finish from holding its locks indefinitely.
+///
+/// Session-level `SET`, not `SET LOCAL`: the migrator opens its own transaction per migration, and `SET LOCAL`
+/// outside one is the silent no-op the module docs describe.
+const MIGRATION_TIMEOUTS: [&str; 2] =
+    ["SET lock_timeout = '5s'", "SET statement_timeout = '10min'"];
+
+/// Migrates a provisioned tenant's schema and records the outcome on its `tenants` row.
+///
+/// A failure marks the tenant `migration_failed`, which `auth` refuses, because a schema at an unknown version
+/// answers every query with a guess. A success clears that mark: before it did, a tenant that failed once stayed
+/// refused after a later run migrated it, until somebody edited the row by hand.
+///
+/// Only an `active` tenant is marked failed, and only a `migration_failed` one is cleared. A `suspended` or
+/// `deprovisioning` tenant keeps its status either way: overwriting it with `migration_failed` and later
+/// clearing that to `active` would unsuspend a tenant somebody had suspended. Its failure is still returned.
+///
+/// # Errors
+/// The migration's error, or the database error that stopped the outcome being recorded.
+pub async fn provisioned_tenant(
+    global: &PgPool,
+    url: &str,
+    slug: &TenantSlug,
+) -> Result<(), Error> {
+    match tenant(url, &slug.schema_name()).await {
+        Ok(()) => {
+            sqlx::query(
+                "UPDATE dam_global.tenants SET status = 'active', updated_at = now() \
+                 WHERE slug = $1 AND status = 'migration_failed'",
+            )
+            .bind(slug.as_str())
+            .execute(global)
+            .await?;
+            Ok(())
+        }
+        Err(error) => {
+            sqlx::query(
+                "UPDATE dam_global.tenants SET status = 'migration_failed', updated_at = now() \
+                 WHERE slug = $1 AND status = 'active'",
+            )
+            .bind(slug.as_str())
+            .execute(global)
+            .await?;
+            Err(error)
+        }
+    }
 }
 
 /// Applies tenant migrations to the template schema.

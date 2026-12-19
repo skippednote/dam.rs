@@ -358,19 +358,13 @@ async fn main() -> anyhow::Result<()> {
                         failed += 1;
                         continue;
                     };
-                    match dam_db::migrate::tenant(url, &slug.schema_name()).await {
+                    // Records the outcome on the tenant row: marks it `migration_failed`, or clears that mark
+                    // when an earlier run had failed and this one succeeded.
+                    match dam_db::migrate::provisioned_tenant(&pool, url, &slug).await {
                         Ok(()) => tracing::info!(slug = %slug, "migrated"),
                         Err(e) => {
                             failed += 1;
                             tracing::error!(slug = %slug, error = %e, "migration failed");
-                            sqlx::query(
-                                "UPDATE dam_global.tenants SET status = 'migration_failed' \
-                                 WHERE slug = $1",
-                            )
-                            .bind(raw)
-                            .execute(&pool)
-                            .await
-                            .context("marking tenant failed")?;
                         }
                     }
                 }

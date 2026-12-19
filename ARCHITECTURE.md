@@ -273,7 +273,12 @@ let opts = PgConnectOptions::from_str(&url)?
 sqlx creates its `_sqlx_migrations` bookkeeping table in the first schema on
 the `search_path`, which gives each tenant an independent migration ledger for
 free. A tenant that fails to migrate is marked `status = 'migration_failed'`
-and skipped by the API rather than blocking the rest of the fleet.
+and skipped by the API rather than blocking the rest of the fleet; the next
+run that migrates it sets it back to `active`. Only an `active` tenant is
+marked, so a suspended one stays suspended. Tenant migrations run with
+`lock_timeout = 5s` and `statement_timeout = 10min`, so a migration stuck
+behind a long query fails and is retried rather than stalling that tenant's
+traffic behind its lock (`crates/dam-db/src/migrate.rs`).
 
 ### 5.4 Provisioning
 
