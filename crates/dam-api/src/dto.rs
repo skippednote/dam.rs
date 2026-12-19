@@ -78,16 +78,31 @@ pub struct AssetSummary {
 
 /// One page of results.
 ///
-/// `total` is separate from `items.len()` and load-bearing for accessibility: a virtualised grid must
-/// report the real row count in `aria-rowcount`, or a screen reader announces "20 items" for a library
-/// of a hundred thousand.
+/// `total`, where an endpoint counts, is separate from `items.len()` and load-bearing for accessibility: a
+/// virtualised grid must report the real row count in `aria-rowcount`, or a screen reader announces "20 items"
+/// for a library of a hundred thousand. Where it does not count (`GET /assets`), the grid reports the row count
+/// as unknown, which ARIA has a value for, rather than the size of what it has loaded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AssetPage {
     pub items: Vec<AssetSummary>,
-    /// Total matching assets, not the number returned.
-    pub total: i64,
+    /// Total matching assets, not the number returned — or absent where the endpoint does not count.
+    ///
+    /// `GET /assets` does not: it pages by cursor (`next_cursor`), and a total there would be a read of every
+    /// asset the caller may see on every page, which is the cost cursor paging exists to remove. A client
+    /// treats an absent total as "unknown" and asks for more while `next_cursor` is present. Search and the
+    /// worklists still count, and say so here.
+    #[serde(default)]
+    pub total: Option<i64>,
     /// Zero-based index of the first item in `items` within the full result set.
+    ///
+    /// Always 0 on a cursor-paged response, whose pages are positioned by `next_cursor` rather than by index:
+    /// a client appends the next page to the items it already holds.
     pub offset: i64,
+    /// Where the next page starts, when there is one. Opaque: send it back as `cursor` with the same `order`.
+    ///
+    /// Only `GET /assets` sets it. Absent there means this is the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     /// Whether `items` are in relevance order.
     ///
     /// False when the query contained a clause the index cannot answer — category or collection membership,

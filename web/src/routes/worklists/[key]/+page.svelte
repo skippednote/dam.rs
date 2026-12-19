@@ -38,7 +38,9 @@
 			const [lists, first] = await Promise.all([listWorklists(), worklistPage(key)]);
 			list = lists.find((one) => one.key === key) ?? null;
 			items = first.items;
-			total = first.total;
+			// A worklist counts its rows; `?? items.length` only types the field, which is optional on the wire
+			// because the browse endpoint does not count.
+			total = first.total ?? first.items.length;
 		} catch (caught) {
 			error =
 				caught instanceof ApiError && caught.status === 404

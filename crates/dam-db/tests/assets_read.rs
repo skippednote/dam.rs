@@ -396,6 +396,139 @@ async fn every_asset_appears_exactly_once_across_the_pages() {
 }
 
 #[tokio::test]
+async fn the_cursor_walks_every_order_without_a_repeat_or_a_gap() {
+    // The grid's read (`page_after`) pages by key rather than by offset. What it has to get right is the
+    // boundary: rows that share a sort value — a timestamp, a name, a size — must neither repeat nor vanish
+    // between one page and the next, in every order a grid offers, under a scoped caller as well as an
+    // administrator. The reference is the counted pager over the same predicate and order, read in one go.
+    let (_pg, pool) = db().await;
+    let mine = group(&pool, "mine").await;
+    let viewer = Uuid::new_v4();
+    // 120 rows over three timestamps, four names, five sizes: every page boundary at a limit of 7 falls inside a
+    // run of ties for every order. Two in three are in the scoped caller's group, one in four is a favourite.
+    sqlx::query(
+        "INSERT INTO assets (id, content_hash, filename, mime, bytes, version_group_id, created_at) \
+         SELECT gen_random_uuid(), md5(n::text) || md5(n::text), 'tied-' || (n % 4) || '.jpg', \
+                'image/jpeg', 10 * (n % 5), gen_random_uuid(), \
+                timestamptz '2026-08-18 09:00:00Z' + make_interval(mins => n % 3) \
+         FROM generate_series(1, 120) AS n",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert");
+    sqlx::query(
+        "INSERT INTO asset_group_members (group_id, asset_id) \
+         SELECT $1, id FROM (SELECT id, row_number() OVER (ORDER BY id) AS r FROM assets) s WHERE r % 3 <> 0",
+    )
+    .bind(mine)
+    .execute(&pool)
+    .await
+    .expect("members");
+    sqlx::query(
+        "INSERT INTO asset_favourites (identity_id, asset_id) \
+         SELECT $1, id FROM (SELECT id, row_number() OVER (ORDER BY id) AS r FROM assets) s WHERE r % 4 = 0",
+    )
+    .bind(viewer)
+    .execute(&pool)
+    .await
+    .expect("favourites");
+
+    for predicate in [access(None), access(Some(&[mine]))] {
+        for order in [
+            Order::Newest,
+            Order::Oldest,
+            Order::FilenameAsc,
+            Order::FilenameDesc,
+            Order::LargestFirst,
+            Order::FavouritesFirst(viewer),
+        ] {
+            let expected: Vec<Uuid> = assets::page(&pool, &predicate, order, 0, 500)
+                .await
+                .expect("reference")
+                .items
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            let mut walked: Vec<Uuid> = Vec::new();
+            let mut after = None;
+            loop {
+                let slice = assets::page_after(&pool, &predicate, order, after.as_ref(), 7)
+                    .await
+                    .expect("slice");
+                assert!(slice.items.len() <= 7);
+                walked.extend(slice.items.iter().map(|a| a.id));
+                match slice.next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+                assert!(
+                    walked.len() <= expected.len(),
+                    "{order:?}: the walk does not end"
+                );
+            }
+            assert_eq!(
+                walked, expected,
+                "{order:?}: the pages, joined, are the list"
+            );
+        }
+    }
+
+    // A key from one order is not a position in another, and is refused rather than reinterpreted.
+    let newest = assets::page_after(&pool, &access(None), Order::Newest, None, 7)
+        .await
+        .expect("slice");
+    assert!(
+        assets::page_after(
+            &pool,
+            &access(None),
+            Order::LargestFirst,
+            newest.next.as_ref(),
+            7
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_last_page_says_so_and_an_empty_library_is_one_empty_page() {
+    // `next` is how a grid knows to stop asking, without a count. A page that is exactly full is not proof of
+    // more: the read asks for one row past the page to tell the two apart.
+    let (_pg, pool) = db().await;
+    let empty = assets::page_after(&pool, &access(None), Order::Newest, None, 2)
+        .await
+        .expect("slice");
+    assert!(empty.items.is_empty() && empty.next.is_none());
+
+    for n in 0..4 {
+        asset(
+            &pool,
+            &Spec {
+                filename: &format!("last-{n}.jpg"),
+                bytes: 10,
+                minutes_ago: n,
+                group: None,
+            },
+        )
+        .await;
+    }
+    let first = assets::page_after(&pool, &access(None), Order::Newest, None, 2)
+        .await
+        .expect("slice");
+    assert_eq!(first.items.len(), 2);
+    let second = assets::page_after(&pool, &access(None), Order::Newest, first.next.as_ref(), 2)
+        .await
+        .expect("slice");
+    assert_eq!(second.items.len(), 2);
+    assert!(second.next.is_none(), "exactly full, and the last");
+    // And nobody scoped to nothing is shown anything, cursor or not.
+    let nothing = assets::page_after(&pool, &scoped_to_nothing(), Order::Newest, None, 2)
+        .await
+        .expect("slice");
+    assert!(nothing.items.is_empty() && nothing.next.is_none());
+}
+
+#[tokio::test]
 async fn the_orders_actually_order() {
     let (_pg, pool) = db().await;
     let oldest_small = asset(

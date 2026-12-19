@@ -2894,9 +2894,10 @@ export interface components {
         /**
          * @description One page of results.
          *
-         *     `total` is separate from `items.len()` and load-bearing for accessibility: a virtualised grid must
-         *     report the real row count in `aria-rowcount`, or a screen reader announces "20 items" for a library
-         *     of a hundred thousand.
+         *     `total`, where an endpoint counts, is separate from `items.len()` and load-bearing for accessibility: a
+         *     virtualised grid must report the real row count in `aria-rowcount`, or a screen reader announces "20 items"
+         *     for a library of a hundred thousand. Where it does not count (`GET /assets`), the grid reports the row count
+         *     as unknown, which ARIA has a value for, rather than the size of what it has loaded.
          */
         AssetPage: {
             /**
@@ -2910,8 +2911,17 @@ export interface components {
             did_you_mean?: string | null;
             items: components["schemas"]["AssetSummary"][];
             /**
+             * @description Where the next page starts, when there is one. Opaque: send it back as `cursor` with the same `order`.
+             *
+             *     Only `GET /assets` sets it. Absent there means this is the last page.
+             */
+            next_cursor?: string | null;
+            /**
              * Format: int64
              * @description Zero-based index of the first item in `items` within the full result set.
+             *
+             *     Always 0 on a cursor-paged response, whose pages are positioned by `next_cursor` rather than by index:
+             *     a client appends the next page to the items it already holds.
              */
             offset: number;
             /**
@@ -2926,9 +2936,14 @@ export interface components {
             ranked?: boolean;
             /**
              * Format: int64
-             * @description Total matching assets, not the number returned.
+             * @description Total matching assets, not the number returned — or absent where the endpoint does not count.
+             *
+             *     `GET /assets` does not: it pages by cursor (`next_cursor`), and a total there would be a read of every
+             *     asset the caller may see on every page, which is the cost cursor paging exists to remove. A client
+             *     treats an absent total as "unknown" and asks for more while `next_cursor` is present. Search and the
+             *     worklists still count, and say so here.
              */
-            total: number;
+            total?: number | null;
         };
         /**
          * @description One asset, as the grid renders it.
@@ -5968,7 +5983,15 @@ export interface operations {
     list: {
         parameters: {
             query?: {
-                /** @description Zero-based index of the first row wanted. A virtualised grid sends the window it is about to draw. */
+                /**
+                 * @description Where to start: the `next_cursor` of the previous page, read with the same `order`. Absent for the
+                 *     first page.
+                 */
+                cursor?: string | null;
+                /**
+                 * @description No longer accepted beyond 0. This endpoint pages by cursor; an offset past zero is refused rather than
+                 *     ignored, because ignoring it would answer page one again and a grid would append it as page two.
+                 */
                 offset?: number;
                 /** @description Rows wanted. Clamped server-side; see `dam_db::assets::MAX_LIMIT`. */
                 limit?: number;
@@ -5980,7 +6003,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description One page, with the total counted under the caller's own scope */
+            /** @description One page, and the cursor for the next one when there is more. No total: see `next_cursor` */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -5998,6 +6021,13 @@ export interface operations {
             };
             /** @description Authenticated, and holds no read scope */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A cursor this endpoint did not issue, one from a different order, or an offset past zero */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

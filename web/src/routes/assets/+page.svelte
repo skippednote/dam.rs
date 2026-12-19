@@ -99,6 +99,19 @@
 	 */
 	let engagementNotice = $state('');
 
+	/**
+	 * How many rows the grid sizes itself for.
+	 *
+	 * The server's total where it counted (a search). Browsing pages by cursor and does not count the library,
+	 * so there it is what has been loaded, plus a page of room while `next_cursor` says there is more — which is
+	 * what scrolls the grid far enough to ask for it.
+	 */
+	const gridTotal = $derived(
+		result ? (result.total ?? result.items.length + (result.next_cursor ? PAGE : 0)) : 0
+	);
+	/** Whether more assets exist than anything here has counted. */
+	const uncounted = $derived(result != null && result.total == null && !!result.next_cursor);
+
 	/** Discards a stale response, so a fast second search cannot be overwritten by a slow first one. */
 	let generation = 0;
 	/** The same protection for the inspector: a slow asset read must not reopen a cleared selection. */
@@ -586,9 +599,13 @@
 					aria-live="polite"
 				>
 					<p>
-						{result.total}
-						{result.total === 1 ? 'asset' : 'assets'}
-						{#if ranked && result.total > 0}
+						<!--
+							Browsing does not count the library (the server pages by cursor), so the count is what has
+							been loaded, with a "+" while there is more.
+						-->
+						{result.total ?? result.items.length}{uncounted ? '+' : ''}
+						{(result.total ?? result.items.length) === 1 && !uncounted ? 'asset' : 'assets'}
+						{#if ranked && (result.total ?? 0) > 0}
 							<!--
 							Only when something was found. "0 assets · ranked by relevance, capped at the first
 							1,000" describes the ordering of nothing, and next to a did-you-mean it is a sentence
@@ -629,7 +646,8 @@
 				-->
 				<AssetGrid
 					items={result.items}
-					total={result.total}
+					total={gridTotal}
+					more={uncounted}
 					offset={result.offset}
 					columns={4}
 					height={720}

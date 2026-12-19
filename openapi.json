@@ -453,9 +453,21 @@
         "operationId": "list",
         "parameters": [
           {
+            "name": "cursor",
+            "in": "query",
+            "description": "Where to start: the `next_cursor` of the previous page, read with the same `order`. Absent for the\nfirst page.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "name": "offset",
             "in": "query",
-            "description": "Zero-based index of the first row wanted. A virtualised grid sends the window it is about to draw.",
+            "description": "No longer accepted beyond 0. This endpoint pages by cursor; an offset past zero is refused rather than\nignored, because ignoring it would answer page one again and a grid would append it as page two.",
             "required": false,
             "schema": {
               "type": "integer",
@@ -483,7 +495,7 @@
         ],
         "responses": {
           "200": {
-            "description": "One page, with the total counted under the caller's own scope",
+            "description": "One page, and the cursor for the next one when there is more. No total: see `next_cursor`",
             "content": {
               "application/json": {
                 "schema": {
@@ -497,6 +509,9 @@
           },
           "403": {
             "description": "Authenticated, and holds no read scope"
+          },
+          "422": {
+            "description": "A cursor this endpoint did not issue, one from a different order, or an offset past zero"
           }
         }
       }
@@ -8088,10 +8103,9 @@
       },
       "AssetPage": {
         "type": "object",
-        "description": "One page of results.\n\n`total` is separate from `items.len()` and load-bearing for accessibility: a virtualised grid must\nreport the real row count in `aria-rowcount`, or a screen reader announces \"20 items\" for a library\nof a hundred thousand.",
+        "description": "One page of results.\n\n`total`, where an endpoint counts, is separate from `items.len()` and load-bearing for accessibility: a\nvirtualised grid must report the real row count in `aria-rowcount`, or a screen reader announces \"20 items\"\nfor a library of a hundred thousand. Where it does not count (`GET /assets`), the grid reports the row count\nas unknown, which ARIA has a value for, rather than the size of what it has loaded.",
         "required": [
           "items",
-          "total",
           "offset"
         ],
         "properties": {
@@ -8108,19 +8122,29 @@
               "$ref": "#/components/schemas/AssetSummary"
             }
           },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the next page starts, when there is one. Opaque: send it back as `cursor` with the same `order`.\n\nOnly `GET /assets` sets it. Absent there means this is the last page."
+          },
           "offset": {
             "type": "integer",
             "format": "int64",
-            "description": "Zero-based index of the first item in `items` within the full result set."
+            "description": "Zero-based index of the first item in `items` within the full result set.\n\nAlways 0 on a cursor-paged response, whose pages are positioned by `next_cursor` rather than by index:\na client appends the next page to the items it already holds."
           },
           "ranked": {
             "type": "boolean",
             "description": "Whether `items` are in relevance order.\n\nFalse when the query contained a clause the index cannot answer — category or collection membership,\nwhich are joins — so it was answered in SQL and ordered by recency instead. Reported rather than left\nimplicit because a grid that says \"ranked by relevance\" over a `created_at` ordering is lying about the\none thing a reader might act on; and because the *count* means something different too, being exact\nrather than capped by the ranking overfetch."
           },
           "total": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
-            "description": "Total matching assets, not the number returned."
+            "description": "Total matching assets, not the number returned — or absent where the endpoint does not count.\n\n`GET /assets` does not: it pages by cursor (`next_cursor`), and a total there would be a read of every\nasset the caller may see on every page, which is the cost cursor paging exists to remove. A client\ntreats an absent total as \"unknown\" and asks for more while `next_cursor` is present. Search and the\nworklists still count, and say so here."
           }
         }
       },

@@ -314,8 +314,9 @@ async fn the_library_shows_one_row_per_group(f: &Fixture) {
         !names.contains(&"brochure-a.jpg"),
         "a superseded version is in the library: {names:?}"
     );
-    // And the total agrees with the rows, or pagination contradicts itself.
-    assert_eq!(body["total"].as_u64(), Some(names.len() as u64), "{body}");
+    // And the page says it is the whole of it, or pagination contradicts itself: a superseded version counted
+    // but not listed would leave a cursor pointing at rows that never arrive.
+    assert!(body["next_cursor"].is_null(), "{body}");
 }
 
 async fn an_old_version_is_still_readable_by_id(f: &Fixture) {

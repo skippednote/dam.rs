@@ -274,7 +274,10 @@ async fn the_tenant_comes_from_the_key_and_nothing_else(f: &Fixture) {
         .map(|item| item["id"].as_str().expect("id").parse().expect("uuid"))
         .collect();
     assert_eq!(ids, vec![mine], "only this tenant's assets");
-    assert_eq!(page["total"], 1, "and only this tenant's total");
+    assert!(
+        page["next_cursor"].is_null(),
+        "and no further page of another tenant's: {page}"
+    );
 
     let other = json(send(&f.app, get("/assets", Some(&f.other_key))).await).await;
     assert_eq!(
@@ -340,28 +343,68 @@ async fn the_page_carries_what_the_grid_draws(f: &Fixture) {
          delivery URL rather than a field"
     );
     assert!(page["offset"].is_number());
+    // Not counted: the grid pages by cursor, and a total would be a read of the whole library per page.
+    assert!(page["total"].is_null(), "{page}");
 }
 
 async fn paging_parameters_are_honoured_and_clamped(f: &Fixture) {
     for n in 0..5 {
         asset(&f.acme, &format!("paged-{n}.jpg")).await;
     }
-    let first = json(send(&f.app, get("/assets?offset=0&limit=2", Some(&f.key))).await).await;
-    assert_eq!(first["items"].as_array().expect("items").len(), 2);
-    assert_eq!(first["offset"], 0);
-
-    let second = json(send(&f.app, get("/assets?offset=2&limit=2", Some(&f.key))).await).await;
-    assert_eq!(second["offset"], 2);
-    assert_ne!(
-        first["items"][0]["id"], second["items"][0]["id"],
-        "a second page must not repeat the first"
+    // Every asset exactly once, walking the cursor to the end two at a time.
+    let everything = json(send(&f.app, get("/assets?limit=500", Some(&f.key))).await).await;
+    let expected: Vec<String> = everything["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert!(expected.len() >= 5, "{everything}");
+    let mut walked: Vec<String> = Vec::new();
+    let mut path = "/assets?limit=2".to_owned();
+    loop {
+        let page = json(send(&f.app, get(&path, Some(&f.key))).await).await;
+        let items = page["items"].as_array().expect("items");
+        assert!(items.len() <= 2, "{page}");
+        walked.extend(
+            items
+                .iter()
+                .map(|item| item["id"].as_str().expect("id").to_owned()),
+        );
+        match page["next_cursor"].as_str() {
+            Some(cursor) => path = format!("/assets?limit=2&cursor={cursor}"),
+            None => break,
+        }
+        assert!(walked.len() <= expected.len(), "the walk does not end");
+    }
+    assert_eq!(
+        walked, expected,
+        "the pages, joined, are the library in order"
     );
 
-    // From a query string, so neither can be trusted and neither should be a 500.
+    // From a query string, so none of these can be trusted and none should be a 500.
     let absurd = send(&f.app, get("/assets?limit=999999999", Some(&f.key))).await;
     assert_eq!(absurd.status(), StatusCode::OK);
     let negative = send(&f.app, get("/assets?offset=-10", Some(&f.key))).await;
     assert_eq!(negative.status(), StatusCode::OK);
+    // An offset is refused rather than ignored: ignoring it answers page one again, which a grid appends as
+    // page two.
+    let offset = send(&f.app, get("/assets?offset=2&limit=2", Some(&f.key))).await;
+    assert_eq!(offset.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let forged = send(&f.app, get("/assets?cursor=not-a-cursor", Some(&f.key))).await;
+    assert_eq!(forged.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    // A cursor from one order is not a position in another.
+    let first = json(send(&f.app, get("/assets?limit=2", Some(&f.key))).await).await;
+    let cursor = first["next_cursor"].as_str().expect("more than one page");
+    let elsewhere = send(
+        &f.app,
+        get(
+            &format!("/assets?limit=2&order=largest_first&cursor={cursor}"),
+            Some(&f.key),
+        ),
+    )
+    .await;
+    assert_eq!(elsewhere.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 async fn an_unknown_order_is_refused_rather_than_silently_defaulted(f: &Fixture) {

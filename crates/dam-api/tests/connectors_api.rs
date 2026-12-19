@@ -314,7 +314,10 @@ async fn the_key_it_returns_reads_through_the_ordinary_predicate(f: &Fixture) {
     // Absent, not present-and-refused. A row a connector can see the existence of is a row a misconfigured
     // view can put on a page.
     assert!(!ids.contains(&f.internal.to_string().as_str()));
-    assert_eq!(page["total"], 1, "the count is the connector's too");
+    assert!(
+        page["next_cursor"].is_null(),
+        "and no further page hides the internal one: {page}"
+    );
 }
 
 async fn a_connector_with_no_groups_is_refused_rather_than_shown_an_empty_library(f: &Fixture) {
@@ -376,7 +379,7 @@ async fn a_connector_with_no_groups_is_refused_rather_than_shown_an_empty_librar
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"].as_array().expect("items").len(), 1, "{page}");
 }
 
 async fn allowing_originals_grants_download_and_nothing_more(f: &Fixture) {

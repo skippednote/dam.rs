@@ -254,7 +254,8 @@ pub async fn page(
     Ok(Json(AssetPage {
         did_you_mean: None,
         items,
-        total: page.total,
+        total: Some(page.total),
+        next_cursor: None,
         offset: page.offset,
         ranked: false,
     }))

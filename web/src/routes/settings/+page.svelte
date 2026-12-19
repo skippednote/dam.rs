@@ -41,9 +41,14 @@
 			// A real authenticated request, not a health check: only this proves the key is accepted, that
 			// its identity has a membership, and that the tenant's schema exists.
 			const page = await listAssets({ limit: 1 });
+			// The library is not counted (the server pages by cursor), so this says whether there is anything
+			// rather than how much.
 			result = {
 				ok: true,
-				message: `Connected. ${page.total} asset${page.total === 1 ? '' : 's'} visible to this key.`
+				message:
+					page.items.length === 0
+						? 'Connected. No assets are visible to this key yet.'
+						: 'Connected. Assets are visible to this key.'
 			};
 			key = '';
 		} catch (caught) {

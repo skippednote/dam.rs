@@ -30,8 +30,8 @@
 //!
 //! On a tenant seeded with 100,000 assets, with `auto_explain` loaded into the app's own connections, so the
 //! plan asserted on is the one the handler's actual statement got with its actual parameters, not a
-//! reconstruction of the SQL. The assertions that fail today are `#[ignore]`d with the branch that fixes them:
-//! they are the acceptance test for that change, and removing the `ignore` is part of it.
+//! reconstruction of the SQL. An assertion that fails is `#[ignore]`d with the branch that fixes it: it is the
+//! acceptance test for that change, and removing the `ignore` is part of it.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -70,7 +70,8 @@ struct Budget {
 const BUDGETS: &[Budget] = &[
     // Target ≤ 5 (audit P1, P4). Today: 7 to authorise (key, membership, a TenantConn of BEGIN + namespace
     // check + SET LOCAL, membership again, COMMIT), then a second TenantConn of 3, the page, which have
-    // thumbnails, engagement, which have attachments, and COMMIT.
+    // thumbnails, engagement, which have attachments, and COMMIT. Keyset paging did not change this count:
+    // what it changed is how many rows "the page" visits, which the plan-shape test below holds.
     Budget {
         route: "grid page",
         statements: 15,
@@ -234,7 +235,6 @@ async fn the_grid_query_plan_is_captured_from_the_handler() {
 /// - no plan node produces more than ten pages' worth of rows, counting every loop. This is the one that
 ///   catches a fix which moves the full count into a second statement instead of removing it.
 #[tokio::test]
-#[ignore = "fixed by grid-keyset-paging: count(*) OVER () still pushes every asset through the placement join"]
 async fn the_grid_query_visits_a_page_of_rows_not_the_library() {
     let f = Fixture::start(PLAN_ASSETS, Explain::On).await;
     let plans = f.grid_plans().await;
