@@ -144,13 +144,13 @@ async fn metrics(State(state): State<Arc<ObservabilityState>>, headers: HeaderMa
 
     // Refreshed on scrape rather than on a timer. Queue depth is a fact about the database, not something this
     // process accumulates, and a background refresher would be a second schedule to reason about for one
-    // cheap grouped query over a table that is small by construction — the queue is work not yet done.
+    // grouped query over the unfinished jobs (`jobs::depth` says why not the finished ones).
     //
     // A failure here does not fail the scrape: the HTTP metrics are still worth having, and a monitoring
     // endpoint that returns 500 because one gauge could not be read is a monitoring endpoint that goes dark
     // exactly when the database is the thing going wrong.
-    match queue_depth(&state.global).await {
-        Ok(series) => state.metrics.set_gauge("damrs_jobs", series),
+    match dam_db::jobs::depth(&state.global).await {
+        Ok(depth) => set_queue_gauges(&state.metrics, depth),
         Err(error) => tracing::warn!(%error, "metrics: reading queue depth"),
     }
 
@@ -165,20 +165,32 @@ async fn metrics(State(state): State<Arc<ObservabilityState>>, headers: HeaderMa
         .into_response()
 }
 
-/// Jobs by kind and state.
+/// The queue gauges, from one [`dam_db::jobs::Depth`].
 ///
-/// The `dead` and `failed` counts are the ones worth alerting on, and they are invisible without this: a
-/// worker that fails every derivative looks identical from the outside to one with nothing to do.
-async fn queue_depth(global: &sqlx::PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
-    let rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT kind, state, count(*) FROM dam_global.jobs GROUP BY kind, state ORDER BY kind, state",
-    )
-    .fetch_all(global)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(kind, state, count)| (format!(r#"kind="{kind}",state="{state}""#), count))
-        .collect())
+/// - `damrs_jobs{kind,state}`: jobs in every state but `succeeded`. The `dead` count is the one worth alerting
+///   on, and it is invisible without this: a worker that fails every derivative looks identical from the
+///   outside to one with nothing to do.
+/// - `damrs_jobs_ready`: queued jobs whose time has come. What worker autoscaling reads (`docs/` has how to
+///   publish it to CloudWatch as `QueuedJobs`).
+/// - `damrs_jobs_oldest_ready_age_seconds`: how long the longest-waiting of those has been runnable.
+///
+/// The last two carry no labels at all. Fleet-wide is what a scaling policy needs, and AGENTS.md's rule holds
+/// for anything added here: a tenant goes on a span, never on a label — a thousand tenants would be a thousand
+/// series per metric.
+fn set_queue_gauges(metrics: &Metrics, depth: dam_db::jobs::Depth) {
+    metrics.set_gauge(
+        "damrs_jobs",
+        depth
+            .by_kind_state
+            .into_iter()
+            .map(|(kind, state, jobs)| (format!(r#"kind="{kind}",state="{state}""#), jobs))
+            .collect(),
+    );
+    metrics.set_gauge("damrs_jobs_ready", vec![(String::new(), depth.ready)]);
+    metrics.set_gauge(
+        "damrs_jobs_oldest_ready_age_seconds",
+        vec![(String::new(), depth.oldest_ready_secs)],
+    );
 }
 
 /// Length-independent comparison.
@@ -196,6 +208,38 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_queue_gauges_render_as_the_scrape_and_the_scaling_policy_expect() {
+        let metrics = Metrics::new();
+        set_queue_gauges(
+            &metrics,
+            dam_db::jobs::Depth {
+                by_kind_state: vec![
+                    ("derive".to_owned(), "queued".to_owned(), 4),
+                    ("enrich".to_owned(), "dead".to_owned(), 1),
+                ],
+                ready: 3,
+                oldest_ready_secs: 120,
+            },
+        );
+        let rendered = metrics.render();
+        for line in [
+            r#"damrs_jobs{kind="derive",state="queued"} 4"#,
+            r#"damrs_jobs{kind="enrich",state="dead"} 1"#,
+            "damrs_jobs_ready 3",
+            "damrs_jobs_oldest_ready_age_seconds 120",
+        ] {
+            assert!(
+                rendered.lines().any(|l| l == line),
+                "missing `{line}` in:\n{rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains("tenant"),
+            "no queue gauge carries a tenant label: {rendered}"
+        );
+    }
 
     #[test]
     fn comparison_rejects_the_obvious_cases() {
