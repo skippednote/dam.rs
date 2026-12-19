@@ -64,6 +64,23 @@ describe('ARIA grid semantics', () => {
 			.toHaveAttribute('aria-rowcount', String(Math.ceil(100_000 / 4)));
 	});
 
+	it('reports an uncounted collection as unknown rather than as what is loaded', async () => {
+		// Browsing pages by cursor and does not count the library, so the page passes what it has loaded plus
+		// room for the next page. Reporting that as the row count would be the bug above in a new form: a
+		// library of a hundred thousand announced as thirty rows. ARIA's word for "not known" is -1.
+		const screen = await render(AssetGrid, {
+			items: assets(60),
+			total: 120,
+			more: true,
+			offset: 0,
+			columns: 4,
+			height: 400,
+			rowHeight: 120
+		});
+		await expect.element(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '-1');
+		await expect.element(screen.getByText('at least 60 assets')).toBeInTheDocument();
+	});
+
 	it('reports the column count', async () => {
 		const screen = await grid(assets(8), 8, 4);
 		await expect.element(screen.getByRole('grid')).toHaveAttribute('aria-colcount', '4');

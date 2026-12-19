@@ -155,13 +155,19 @@ function describe(status: number, body: unknown): string {
 	}
 }
 
+/**
+ * A page of the library, by cursor.
+ *
+ * No offset and no total: the server pages by key, and a page carries `next_cursor` while there is more. Send
+ * it back as `cursor` with the same `order` for the page after.
+ */
 export async function listAssets(params: {
-	offset?: number;
+	cursor?: string;
 	limit?: number;
 	order?: SortOrder;
 }): Promise<AssetPage> {
 	const query = new URLSearchParams();
-	if (params.offset !== undefined) query.set('offset', String(params.offset));
+	if (params.cursor) query.set('cursor', params.cursor);
 	if (params.limit !== undefined) query.set('limit', String(params.limit));
 	if (params.order) query.set('order', params.order);
 	return request<AssetPage>(`/assets?${query}`);

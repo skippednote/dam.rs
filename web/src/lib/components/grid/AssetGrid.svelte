@@ -25,6 +25,15 @@
 		items,
 		/** Total matching assets, which is not `items.length` — see `aria-rowcount`. */
 		total,
+		/**
+		 * Whether the collection is larger than `total` says, by an amount nobody has counted.
+		 *
+		 * The browse endpoint pages by cursor and does not count the library, so a page passes what it has loaded
+		 * plus room for the next page as `total`, and sets this. The grid then reports the row count as unknown
+		 * (`aria-rowcount="-1"`, which is what ARIA defines for it) and announces "at least" rather than a
+		 * number that is only the size of the scrollbar.
+		 */
+		more = false,
 		/** Index of `items[0]` within the full result set. */
 		offset = 0,
 		columns = 4,
@@ -37,6 +46,7 @@
 	}: {
 		items: AssetSummary[];
 		total: number;
+		more?: boolean;
 		offset?: number;
 		columns?: number;
 		height?: number;
@@ -225,12 +235,13 @@
 	 * screen-reader user ever hears, which is exactly why nobody had noticed it. The selected count needs no
 	 * such care: it is always followed by "of N", so it never sits against a noun.
 	 */
+	const counted = $derived(
+		more
+			? `at least ${(offset + items.length).toLocaleString()} assets`
+			: `${total.toLocaleString()} ${total === 1 ? 'asset' : 'assets'}`
+	);
 	const selectionMessage = $derived(
-		selected.size === 0
-			? `${total.toLocaleString()} ${total === 1 ? 'asset' : 'assets'}`
-			: `${selected.size.toLocaleString()} of ${total.toLocaleString()} ${
-					total === 1 ? 'asset' : 'assets'
-				} selected`
+		selected.size === 0 ? counted : `${selected.size.toLocaleString()} of ${counted} selected`
 	);
 </script>
 
@@ -258,7 +269,7 @@
 		bind:this={viewport}
 		role="grid"
 		aria-label="Assets"
-		aria-rowcount={totalRows}
+		aria-rowcount={more ? -1 : totalRows}
 		aria-colcount={columns}
 		aria-multiselectable="true"
 		tabindex="-1"

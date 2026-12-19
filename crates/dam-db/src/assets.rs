@@ -132,6 +132,223 @@ where
     page_narrowed(executor, predicate, None, order, offset, limit).await
 }
 
+/// Where a page ended, in the terms of the order it was read in: the last row's sort key and its id.
+///
+/// The next page is the rows strictly after this one in that order. Unlike an offset, that does not move when
+/// a row is inserted or deleted above it, and it is found by walking an index from a key rather than by
+/// counting past every row before it — which is the difference between a page that costs the page and one
+/// that costs everything above it, every time an infinite scroll asks for more.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum After {
+    /// [`Order::Newest`] and [`Order::Oldest`].
+    Created { at: DateTime<Utc>, id: Uuid },
+    /// [`Order::FilenameAsc`] and [`Order::FilenameDesc`].
+    Filename { name: String, id: Uuid },
+    /// [`Order::LargestFirst`].
+    Bytes { bytes: i64, id: Uuid },
+    /// [`Order::FavouritesFirst`]: whether the last row was a favourite, then the newest-first key.
+    Favourite {
+        favourite: bool,
+        at: DateTime<Utc>,
+        id: Uuid,
+    },
+}
+
+/// One page read by key, and where the next one starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slice {
+    pub items: Vec<Summary>,
+    /// `None` when this is the last page. Known without a count: the read asks for one row more than the page.
+    pub next: Option<After>,
+}
+
+/// One page of assets the caller may see, starting after `after` (or at the top), with no total.
+///
+/// The grid's read. [`page`] counts every matching row with `count(*) OVER ()` and skips with `OFFSET`, so a
+/// page costs the whole library — every row through the placement join before `LIMIT` applies — and an
+/// infinite scroll pays that again for every page it loads. This walks an index from the previous page's last
+/// key instead, so it reads the page and one row more, however large the library.
+///
+/// The default order walks `assets_created_idx` (0001), which is why this needs no index of its own: ties on
+/// `created_at` are broken by `id` over the few rows that share a timestamp, not by sorting the library. The
+/// other orders are not indexed and still sort what the caller can see; they are a choice away from where
+/// every grid opens, and an index each would be a write on every upload.
+///
+/// There is no total, deliberately. A count of what the predicate matches is a read of every matching row,
+/// which is the cost this exists to remove; moving it into a second statement keeps the cost and loses the
+/// snapshot. The grid learns whether there is more from `next`.
+///
+/// `after` must have been produced for the same order; one that was not is refused rather than reinterpreted,
+/// because a key from another order names a position that does not exist in this one.
+pub async fn page_after<'e, E>(
+    executor: E,
+    predicate: &AccessPredicate,
+    order: Order,
+    after: Option<&After>,
+    limit: i64,
+) -> Result<Slice, Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let limit = limit.clamp(1, MAX_LIMIT);
+
+    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(
+        "SELECT assets.id, assets.filename, assets.mime, assets.bytes, assets.width, assets.height, \
+                assets.rights_state, assets.provenance_state, assets.published_at, \
+                assets.legal_hold, assets.created_at, ",
+    );
+    // The favourite flag is selected as well as sorted on, because the next page's key needs it.
+    match order {
+        Order::FavouritesFirst(viewer) => {
+            builder.push(FAVOURITE);
+            builder.push_bind(viewer);
+            builder.push(")");
+        }
+        _ => {
+            builder.push("false");
+        }
+    }
+    builder.push(
+        " AS favourite, placement.storage_class, placement.restore_state \
+         FROM assets ",
+    );
+    builder.push(WARMEST_PLACEMENT);
+    builder.push(" WHERE ");
+    crate::access::push_asset_filter(&mut builder, predicate)?;
+    builder.push(crate::versions::LIBRARY_ROWS);
+    if let Some(after) = after {
+        push_after(&mut builder, order, after)?;
+    }
+    order.push(&mut builder);
+    builder.push(" LIMIT ");
+    // One more than the page: whether it comes back is whether there is a next page.
+    builder.push_bind(limit + 1);
+
+    let mut rows = builder.build().fetch_all(executor).await?;
+    let more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+    rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+
+    let next = match (more, rows.last()) {
+        (true, Some(last)) => Some(key_of(order, last)),
+        _ => None,
+    };
+    let items = rows
+        .iter()
+        .map(|row| {
+            Ok(Summary {
+                id: row.get("id"),
+                filename: row.get("filename"),
+                mime: row.get("mime"),
+                bytes: row.get("bytes"),
+                width: row.get("width"),
+                height: row.get("height"),
+                tier: tier_of(row)?,
+                rights_state: parse_rights(&row.get::<String, _>("rights_state"))?,
+                provenance_state: parse_provenance(&row.get::<String, _>("provenance_state"))?,
+                // Not selected, for the reason `page_narrowed` gives.
+                tag_confidence: None,
+                published_at: row.get("published_at"),
+                legal_hold: row.get("legal_hold"),
+            })
+        })
+        .collect::<Result<Vec<Summary>, Error>>()?;
+
+    Ok(Slice { items, next })
+}
+
+/// The favourite test [`Order::FavouritesFirst`] sorts on, up to the viewer's bind and its closing bracket.
+const FAVOURITE: &str =
+    "EXISTS (SELECT 1 FROM asset_favourites f WHERE f.asset_id = assets.id AND f.identity_id = ";
+
+/// The keyset condition: rows strictly after `after` in `order`.
+///
+/// A row comparison over exactly the columns [`Order::push`] sorts on, in the same direction, so "after" here
+/// and "later" there are one definition. Every order ends in `assets.id`, so the key is unique and no row is
+/// skipped or repeated at a page boundary however many share a timestamp, a name or a size.
+fn push_after(
+    builder: &mut QueryBuilder<Postgres>,
+    order: Order,
+    after: &After,
+) -> Result<(), Error> {
+    match (order, after) {
+        (Order::Newest | Order::Oldest, After::Created { at, id }) => {
+            builder.push(" AND (assets.created_at, assets.id) ");
+            builder.push(if order == Order::Newest { "<" } else { ">" });
+            builder.push(" (");
+            builder.push_bind(*at);
+            builder.push(", ");
+            builder.push_bind(*id);
+            builder.push(")");
+        }
+        (Order::FilenameAsc | Order::FilenameDesc, After::Filename { name, id }) => {
+            builder.push(" AND (assets.filename, assets.id) ");
+            builder.push(if order == Order::FilenameAsc {
+                ">"
+            } else {
+                "<"
+            });
+            builder.push(" (");
+            builder.push_bind(name.clone());
+            builder.push(", ");
+            builder.push_bind(*id);
+            builder.push(")");
+        }
+        (Order::LargestFirst, After::Bytes { bytes, id }) => {
+            builder.push(" AND (assets.bytes, assets.id) < (");
+            builder.push_bind(*bytes);
+            builder.push(", ");
+            builder.push_bind(*id);
+            builder.push(")");
+        }
+        (Order::FavouritesFirst(viewer), After::Favourite { favourite, at, id }) => {
+            // Every column descending, so one row comparison expresses it: `false < true` in Postgres, which
+            // is what puts favourites first under `DESC`.
+            builder.push(" AND (");
+            builder.push(FAVOURITE);
+            builder.push_bind(viewer);
+            builder.push("), assets.created_at, assets.id) < (");
+            builder.push_bind(*favourite);
+            builder.push(", ");
+            builder.push_bind(*at);
+            builder.push(", ");
+            builder.push_bind(*id);
+            builder.push(")");
+        }
+        _ => {
+            return Err(Error::Core(dam_core::Error::Validation {
+                field: "cursor".to_owned(),
+                reason: "a page cursor is only valid for the order it was read in".to_owned(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// The key of `row` in `order`, for the page after it.
+fn key_of(order: Order, row: &sqlx::postgres::PgRow) -> After {
+    let id: Uuid = row.get("id");
+    match order {
+        Order::Newest | Order::Oldest => After::Created {
+            at: row.get("created_at"),
+            id,
+        },
+        Order::FilenameAsc | Order::FilenameDesc => After::Filename {
+            name: row.get("filename"),
+            id,
+        },
+        Order::LargestFirst => After::Bytes {
+            bytes: row.get("bytes"),
+            id,
+        },
+        Order::FavouritesFirst(_) => After::Favourite {
+            favourite: row.get("favourite"),
+            at: row.get("created_at"),
+            id,
+        },
+    }
+}
+
 /// [`page`], with one extra SQL clause `AND`ed onto the access filter.
 ///
 /// Exists for the worklists (Q.20), whose conditions are not in the query IR and should not be: "a required

@@ -226,7 +226,8 @@ pub async fn run(
                     summary
                 })
                 .collect(),
-            total: page.total,
+            total: Some(page.total),
+            next_cursor: None,
             offset,
             ranked: false,
             // No value suggestion on this path, and it is not an omission. A did-you-mean is only made for a
@@ -305,7 +306,8 @@ pub async fn run(
         // The number of *ranked and visible* results, which is not the library total and is capped by the
         // overfetch depth. A grid uses it for `aria-rowcount`; it is honest about being a ranked-result count
         // rather than pretending to be exhaustive.
-        total,
+        total: Some(total),
+        next_cursor: None,
         offset,
         ranked: true,
         did_you_mean,

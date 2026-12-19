@@ -158,7 +158,12 @@ pub async fn fields(
 /// How a client asks for a page.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 pub struct ListParams {
-    /// Zero-based index of the first row wanted. A virtualised grid sends the window it is about to draw.
+    /// Where to start: the `next_cursor` of the previous page, read with the same `order`. Absent for the
+    /// first page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// No longer accepted beyond 0. This endpoint pages by cursor; an offset past zero is refused rather than
+    /// ignored, because ignoring it would answer page one again and a grid would append it as page two.
     #[serde(default)]
     pub offset: i64,
     /// Rows wanted. Clamped server-side; see `dam_db::assets::MAX_LIMIT`.
@@ -166,6 +171,33 @@ pub struct ListParams {
     pub limit: i64,
     #[serde(default)]
     pub order: SortOrder,
+}
+
+/// What a `next_cursor` carries: the order it was read in, and the last row's key in that order.
+///
+/// The order travels with the key so that a cursor sent back with a different `order` is refused rather than
+/// read as a position in an order it was never a position in. Not signed: a caller who edits one only moves
+/// where their own page starts, and the access predicate is applied to the page whatever the cursor says.
+#[derive(Debug, Serialize, Deserialize)]
+struct Cursor {
+    order: SortOrder,
+    after: assets::After,
+}
+
+impl Cursor {
+    fn encode(&self) -> Option<String> {
+        use base64::Engine as _;
+        let json = serde_json::to_vec(self).ok()?;
+        Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+    }
+
+    fn decode(raw: &str) -> Option<Self> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(raw.trim())
+            .ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
 }
 
 fn default_limit() -> i64 {
@@ -259,9 +291,10 @@ pub struct AssetDetail {
     path = "/assets",
     params(ListParams),
     responses(
-        (status = 200, description = "One page, with the total counted under the caller's own scope", body = AssetPage),
+        (status = 200, description = "One page, and the cursor for the next one when there is more. No total: see `next_cursor`", body = AssetPage),
         (status = 401, description = "No usable credential"),
         (status = 403, description = "Authenticated, and holds no read scope"),
+        (status = 422, description = "A cursor this endpoint did not issue, one from a different order, or an offset past zero"),
     ),
     tag = "assets",
 )]
@@ -271,15 +304,39 @@ pub async fn list(
     Query(params): Query<ListParams>,
 ) -> Result<Json<AssetPage>, Failure> {
     let caller = caller::authorize(&state.global, &headers, Action::Read).await?;
+    if params.offset > 0 {
+        return Err(Failure::Unprocessable(
+            "this endpoint pages by cursor: send the previous page's `next_cursor` as `cursor`"
+                .to_owned(),
+        ));
+    }
+    let after = match params.cursor.as_deref().filter(|raw| !raw.is_empty()) {
+        None => None,
+        Some(raw) => match Cursor::decode(raw) {
+            Some(cursor) if cursor.order == params.order => Some(cursor.after),
+            Some(_) => {
+                return Err(Failure::Unprocessable(
+                    "that cursor belongs to a different order; start again without one".to_owned(),
+                ));
+            }
+            None => {
+                return Err(Failure::Unprocessable(
+                    "that cursor is not one this endpoint issued".to_owned(),
+                ));
+            }
+        },
+    };
     // Scoped by a transaction rather than by a per-tenant pool: `SET LOCAL search_path` is
     // transaction-bound, so the pooled connection returns clean and no tenant's path can leak onto a later
     // request (§5.2).
     let mut conn = dam_db::TenantConn::begin(&state.global, &caller.tenant_slug).await?;
-    let page = assets::page(
+    // By key, not by offset, and with no count: see `assets::page_after`. A count of everything the caller may
+    // see, on every page an infinite scroll loads, was most of what a grid page cost.
+    let page = assets::page_after(
         conn.executor(),
         &caller.predicate,
         params.order.resolve(Some(caller.identity_id)),
-        params.offset,
+        after.as_ref(),
         params.limit,
     )
     .await?;
@@ -317,8 +374,15 @@ pub async fn list(
         // Browse, not search: there is no query to have misspelled.
         did_you_mean: None,
         items,
-        total: page.total,
-        offset: page.offset,
+        total: None,
+        offset: 0,
+        next_cursor: page.next.and_then(|after| {
+            Cursor {
+                order: params.order,
+                after,
+            }
+            .encode()
+        }),
         // Browsing is not ranking: this endpoint orders by the caller's chosen `order`, so a grid must not
         // claim relevance over it.
         ranked: false,
