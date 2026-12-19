@@ -310,6 +310,72 @@ pub async fn claim(pool: &PgPool, worker: &str, opts: ClaimOptions) -> Result<Ve
         .collect())
 }
 
+/// Claims up to `limit` more queued jobs of one kind for one tenant, for a worker that already holds one.
+///
+/// For work that is cheaper together than apart: the worker's index stage applies every `index` job it holds
+/// for a tenant under one commit, and a commit costs about as much as indexing thousands of documents. This
+/// tops up what [`claim`]'s fair batch handed it, after the fact and only for a tenant it is already serving,
+/// so fairness across tenants is unchanged: no tenant gets a job here that it did not already have the
+/// worker's attention for.
+///
+/// `FOR UPDATE SKIP LOCKED` is usable here, unlike in [`claim`], because there is no window function; two
+/// workers topping up the same tenant take disjoint rows rather than contending for the same ones. Served by
+/// `jobs_tenant_kind_idx` (`tenant_id, kind, state`).
+///
+/// # Errors
+/// Any database failure.
+pub async fn claim_more(
+    pool: &PgPool,
+    worker: &str,
+    tenant_id: Uuid,
+    kind: &str,
+    limit: i64,
+    lease: Duration,
+) -> Result<Vec<Job>, Error> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(Uuid, Uuid, String, Json, i32, i32)> = sqlx::query_as(
+        "WITH picked AS ( \
+             SELECT id FROM dam_global.jobs \
+             WHERE tenant_id = $3 AND kind = $4 AND state = 'queued' AND run_after <= now() \
+             ORDER BY priority, run_after, id \
+             LIMIT $5 \
+             FOR UPDATE SKIP LOCKED \
+         ) \
+         UPDATE dam_global.jobs j \
+         SET state = 'running', \
+             locked_by = $1, \
+             lease_expires_at = now() + make_interval(secs => $2), \
+             attempts = j.attempts + 1, \
+             updated_at = now() \
+         FROM picked \
+         WHERE j.id = picked.id \
+         RETURNING j.id, j.tenant_id, j.kind, j.payload, j.attempts, j.max_attempts",
+    )
+    .bind(worker)
+    .bind(lease.as_secs_f64())
+    .bind(tenant_id)
+    .bind(kind)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, tenant_id, kind, payload, attempts, max_attempts)| Job {
+                id,
+                tenant_id,
+                kind,
+                payload,
+                attempts,
+                max_attempts,
+            },
+        )
+        .collect())
+}
+
 /// Returns jobs whose lease has lapsed to `queued`, or to `dead` if they are out of
 /// attempts.
 ///
@@ -341,6 +407,26 @@ pub async fn complete(pool: &PgPool, id: Uuid) -> Result<(), Error> {
          WHERE id = $1",
     )
     .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Marks several jobs succeeded in one statement, for work that finished together.
+///
+/// # Errors
+/// Any database failure.
+pub async fn complete_many(pool: &PgPool, ids: &[Uuid]) -> Result<(), Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE dam_global.jobs \
+         SET state = 'succeeded', locked_by = NULL, lease_expires_at = NULL, \
+             finished_at = now(), updated_at = now() \
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
     .execute(pool)
     .await?;
     Ok(())

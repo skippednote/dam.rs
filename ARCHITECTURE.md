@@ -1076,7 +1076,9 @@ segment-reader heap. An LRU pool (`moka`) keeps the active working set open and
 opens cold tenants on demand. Tantivy permits one writer per index *across
 processes*, so a worker takes a writer for one commit and releases it, waiting
 briefly when another worker holds the lock; a cached writer would lock every other
-worker out of that tenant's index for its whole lifetime. Index size, segment merge
+worker out of that tenant's index for its whole lifetime. That commit carries every
+`index` job the worker holds for the tenant (up to `INDEX_BATCH`, topped up from
+the queue), because a commit costs about as much as adding thousands of documents. Index size, segment merge
 policy, and cold-open latency need measuring at M2 — they are currently unknowns
 sitting on both the RTO (§17) and the p99 search latency.
 
