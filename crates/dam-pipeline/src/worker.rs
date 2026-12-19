@@ -76,6 +76,21 @@ pub const IDLE_SLEEP: Duration = Duration::from_millis(500);
 /// crashed worker's job stays stuck.
 pub const LEASE: Duration = Duration::from_secs(120);
 
+/// How long an index job waits for another worker to release a tenant's index lock.
+///
+/// Each worker holds it for one batch and one commit, so this is generous; past it, the batch fails as transient
+/// and the queue's backoff takes over.
+pub const INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// The most `index` jobs for one tenant that one commit applies.
+///
+/// A commit costs about as much as adding thousands of documents (measured: a thousand documents under one
+/// commit in 178 ms, twenty one-document commits in 1.65 s), so one commit per job made a bulk import spend
+/// nearly all of its index time committing. The bound is on how long the writer's lock is held, which every
+/// other worker indexing this tenant waits on for up to [`INDEX_LOCK_WAIT`], and keeps a batch far inside
+/// [`LEASE`].
+pub const INDEX_BATCH: i64 = 256;
+
 /// How often to look for tenants with no metering chain.
 ///
 /// Five minutes, which bounds how long a newly provisioned tenant goes unmetered. Not shorter: the query is
@@ -208,27 +223,156 @@ pub async fn run(context: &Context, shutdown: impl std::future::Future<Output = 
             }
         }
 
-        for job in claimed {
-            let id = job.id;
-            let kind = job.kind.clone();
-            match handle(context, &job).await {
-                Ok(()) => {
-                    if let Err(error) = jobs::complete(&context.global, id).await {
-                        // The work is done and the row says otherwise, so the job will be retried. Every stage
-                        // is idempotent precisely so this is survivable rather than a duplicate.
-                        tracing::error!(%error, %id, kind, "completing a finished job");
-                    }
-                }
-                Err(error) => {
-                    let transient = error.is_transient();
-                    tracing::error!(%id, kind, transient, %error, "job failed");
-                    if let Err(inner) = fail(context, &job, &error).await {
-                        tracing::error!(error = %inner, %id, "recording a job failure");
-                    }
-                }
+        // Index jobs are set aside and run last, a tenant at a time, under one commit each: see
+        // `index_batch`. Last, so a derive in this same batch has already queued its asset's index job and the
+        // top-up picks it up into the same commit rather than leaving it for the next one.
+        let (index_jobs, others): (Vec<Job>, Vec<Job>) =
+            claimed.into_iter().partition(|job| job.kind == kind::INDEX);
+
+        for job in others {
+            let outcome = handle(context, &job).await;
+            settle(context, &job, outcome).await;
+        }
+        index_batches(context, index_jobs).await;
+    }
+}
+
+/// Records one job's outcome on its row.
+async fn settle(context: &Context, job: &Job, outcome: Result<()>) {
+    let id = job.id;
+    let kind = job.kind.as_str();
+    match outcome {
+        Ok(()) => {
+            if let Err(error) = jobs::complete(&context.global, id).await {
+                // The work is done and the row says otherwise, so the job will be retried. Every stage is
+                // idempotent precisely so this is survivable rather than a duplicate.
+                tracing::error!(%error, %id, kind, "completing a finished job");
+            }
+        }
+        Err(error) => {
+            let transient = error.is_transient();
+            tracing::error!(%id, kind, transient, %error, "job failed");
+            if let Err(inner) = fail(context, job, &error).await {
+                tracing::error!(error = %inner, %id, "recording a job failure");
             }
         }
     }
+}
+
+/// Runs the claimed `index` jobs, one tenant at a time, each tenant's under one writer and one commit.
+///
+/// Each tenant's share of the claim is topped up with that tenant's other queued `index` jobs, up to
+/// [`INDEX_BATCH`]. The top-up only takes jobs that are already due, and never waits for more to arrive, so
+/// batching adds no latency to a lone upload; it only stops a burst from paying for a commit per asset.
+///
+/// One tenant's batch failing as a whole (its lock held past [`INDEX_LOCK_WAIT`], a commit that fails) fails
+/// that tenant's jobs and no other tenant's: each tenant has its own index, its own lock and its own commit.
+async fn index_batches(context: &Context, mut claimed: Vec<Job>) {
+    while let Some(first) = claimed.first() {
+        let tenant_id = first.tenant_id;
+        let (mut batch, rest): (Vec<Job>, Vec<Job>) = claimed
+            .into_iter()
+            .partition(|job| job.tenant_id == tenant_id);
+        claimed = rest;
+
+        let room = INDEX_BATCH.saturating_sub(i64::try_from(batch.len()).unwrap_or(INDEX_BATCH));
+        match jobs::claim_more(
+            &context.global,
+            &context.worker,
+            tenant_id,
+            kind::INDEX,
+            room,
+            LEASE,
+        )
+        .await
+        {
+            Ok(more) => batch.extend(more),
+            // Not fatal: the jobs already held are still worth indexing, and the rest stay queued for the next
+            // claim.
+            Err(error) => tracing::warn!(%error, %tenant_id, "claiming more index jobs"),
+        }
+
+        let outcomes = index_batch(context, tenant_id, &batch).await;
+        let mut done = Vec::with_capacity(batch.len());
+        for (job, outcome) in batch.iter().zip(outcomes) {
+            match outcome {
+                Ok(()) => done.push(job.id),
+                Err(error) => settle(context, job, Err(error)).await,
+            }
+        }
+        // One statement for the batch, rather than one round trip per job that committed together.
+        if let Err(error) = jobs::complete_many(&context.global, &done).await {
+            tracing::error!(%error, %tenant_id, jobs = done.len(), "completing indexed jobs");
+        }
+    }
+}
+
+/// Applies one tenant's `index` jobs under one commit, and says what became of each.
+///
+/// The outcomes are in the order of `batch`. A job whose own input is wrong — a payload with no asset id, an
+/// asset that no longer exists — fails on its own, permanently, and the others are committed without it. A
+/// failure of the batch as a whole fails every job in it as transient, so none is lost: the commit is all or
+/// nothing, and re-running an index job is idempotent (see [`index_assets`]).
+async fn index_batch(context: &Context, tenant_id: Uuid, batch: &[Job]) -> Vec<Result<()>> {
+    let slug = match tenant_slug(&context.global, tenant_id).await {
+        Ok(slug) => slug,
+        Err(error) => {
+            let permanent = !error.is_transient();
+            let message = error.to_string();
+            return batch
+                .iter()
+                .map(|_| {
+                    Err(if permanent {
+                        Error::Permanent(message.clone())
+                    } else {
+                        Error::Transient(message.clone())
+                    })
+                })
+                .collect();
+        }
+    };
+
+    let wanted: Vec<Result<Uuid>> = batch
+        .iter()
+        .map(|job| uuid_field(job, "asset_id"))
+        .collect();
+    let ids: Vec<Uuid> = wanted
+        .iter()
+        .filter_map(|id| id.as_ref().ok().copied())
+        .collect();
+
+    match index_assets(context, &slug, &ids).await {
+        Ok(found) => wanted
+            .into_iter()
+            .map(|id| {
+                let id = id?;
+                if found.contains(&id) {
+                    Ok(())
+                } else {
+                    Err(missing(id))
+                }
+            })
+            .collect(),
+        Err(error) => {
+            let message = error.to_string();
+            wanted
+                .into_iter()
+                .map(|id| {
+                    // A job that was malformed is still malformed; say so rather than retrying it.
+                    id?;
+                    Err(Error::Transient(message.clone()))
+                })
+                .collect()
+        }
+    }
+}
+
+/// The failure for an index job whose asset is gone.
+fn missing(asset_id: Uuid) -> Error {
+    // Permanent: an asset deleted outright, rather than soft-deleted, is not coming back.
+    Error::Permanent(format!(
+        "asset {asset_id} does not exist, so there is nothing to index"
+    ))
 }
 
 /// Records a failure, forcing a permanent one to its final attempt.
@@ -649,8 +793,15 @@ pub async fn handle(context: &Context, job: &Job) -> Result<()> {
         }
 
         kind::INDEX => {
+            // One job on its own, for a caller that has one. The worker loop does not come through here: it
+            // applies a tenant's index jobs together, under one commit (`index_batches`).
             let asset_id = uuid_field(job, "asset_id")?;
-            index_one(context, &slug, job.tenant_id, asset_id).await
+            let found = index_assets(context, &slug, &[asset_id]).await?;
+            if found.contains(&asset_id) {
+                Ok(())
+            } else {
+                Err(missing(asset_id))
+            }
         }
 
         kind::BULK => {
@@ -1268,75 +1419,102 @@ pub async fn enqueue_conversion(
     .await?)
 }
 
-/// Writes one asset into the tenant's search index.
+/// Writes assets into the tenant's search index under one writer and one commit, and returns the ones it found.
 ///
-/// Incremental: this deletes the asset's own document and adds it back, rather than rebuilding the tenant's
-/// index. A full reindex per upload would make ingest cost time proportional to the library — which is
+/// Incremental: each asset's own document is deleted and added back, rather than the tenant's index being
+/// rebuilt. A full reindex per upload would make ingest cost time proportional to the library — which is
 /// `damctl reindex`'s job, run deliberately.
-async fn index_one(
+///
+/// An id with no asset row is left out of the result rather than failing the call, so one asset deleted
+/// between its enqueue and now does not cost the rest of the batch its commit. Re-running is idempotent: the
+/// delete-by-term means a document indexed twice is one document.
+///
+/// # Errors
+/// Transient, for anything that stops the commit: the tenant's lock held past [`INDEX_LOCK_WAIT`], a failed
+/// add or commit, or the merge after it. Nothing is committed in that case.
+async fn index_assets(
     context: &Context,
     slug: &TenantSlug,
-    tenant_id: Uuid,
-    asset_id: Uuid,
-) -> Result<()> {
+    asset_ids: &[Uuid],
+) -> Result<std::collections::HashSet<Uuid>> {
+    if asset_ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+
+    // One query for the batch, by primary key, rather than one per asset.
     let mut conn = dam_db::TenantConn::begin(&context.global, slug).await?;
     let defs = dam_db::fields::load(conn.executor()).await?;
-    let row = sqlx::query_as::<_, (String, bool, serde_json::Value, Vec<Uuid>)>(
-        "SELECT assets.filename, assets.deleted_at IS NOT NULL AS deleted, \
+    let rows = sqlx::query_as::<_, (Uuid, String, bool, serde_json::Value, Vec<Uuid>)>(
+        "SELECT assets.id, assets.filename, assets.deleted_at IS NOT NULL AS deleted, \
                 coalesce(m.values, '{}'::jsonb) AS values, \
                 coalesce(array_agg(gm.group_id) FILTER (WHERE gm.group_id IS NOT NULL), '{}') AS groups \
          FROM assets \
          LEFT JOIN asset_metadata m ON m.asset_id = assets.id \
          LEFT JOIN asset_group_members gm ON gm.asset_id = assets.id \
-         WHERE assets.id = $1 \
-         GROUP BY assets.filename, assets.deleted_at, m.values",
+         WHERE assets.id = ANY($1) \
+         GROUP BY assets.id, assets.filename, assets.deleted_at, m.values",
     )
-    .bind(asset_id)
-    .fetch_optional(conn.executor())
+    .bind(asset_ids)
+    .fetch_all(conn.executor())
     .await
     .map_err(dam_db::Error::from)?;
     conn.commit().await?;
 
-    let Some((filename, deleted, values, groups)) = row else {
-        return Err(Error::Permanent(format!(
-            "asset {asset_id} does not exist, so there is nothing to index"
-        )));
-    };
-    let _ = tenant_id;
-
     let schema = dam_search::IndexSchema::new(defs);
-    let writer = context
+    let mut found = std::collections::HashSet::with_capacity(rows.len());
+    let mut documents = Vec::with_capacity(rows.len());
+    for (asset_id, filename, deleted, values, groups) in rows {
+        found.insert(asset_id);
+        let document = dam_search::AssetDocument {
+            asset_id,
+            filename,
+            deleted,
+            group_ids: groups,
+            values: values.as_object().cloned().unwrap_or_default(),
+        };
+        documents.push((
+            tantivy::Term::from_field_text(schema.asset_id(), &asset_id.to_string()),
+            document.to_tantivy(&schema),
+        ));
+    }
+    if documents.is_empty() {
+        return Ok(found);
+    }
+
+    // A writer for this one commit, rather than the pool's cached one: the cached writer holds Tantivy's
+    // per-index lock for the life of the process, which locks every other worker out of this tenant's index.
+    // See `IndexPool::writer_for_one_commit`.
+    let mut writer = context
         .indexes
-        .writer(slug, &schema)
+        .writer_for_one_commit(slug, &schema, INDEX_LOCK_WAIT)
         .await
         .map_err(|e| Error::Transient(format!("opening the index writer: {e}")))?;
-    let mut guard = writer.lock().await;
 
-    // Deleted by term first, so a re-index replaces rather than duplicates: Tantivy has no update, and adding
-    // a document whose id is already present leaves two. The return is an opstamp, not a count of what
-    // matched — there is nothing to check here, which is why it is discarded explicitly rather than by
-    // accident.
-    let _ = guard.delete_term(tantivy::Term::from_field_text(
-        schema.asset_id(),
-        &asset_id.to_string(),
-    ));
+    // Off the runtime: a commit fsyncs and the release waits for a merge, and either on a Tokio worker thread
+    // stalls every other task sharing it.
+    let count = documents.len();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for (term, document) in documents {
+            // Deleted by term first, so a re-index replaces rather than duplicates: Tantivy has no update, and
+            // adding a document whose id is already present leaves two. The return is an opstamp, not a count
+            // of what matched, so there is nothing to check.
+            let _ = writer.delete_term(term);
+            writer
+                .add_document(document)
+                .map_err(|e| Error::Transient(format!("adding a document: {e}")))?;
+        }
+        writer
+            .commit()
+            .map_err(|e| Error::Transient(format!("committing the index: {e}")))?;
+        // Not dropped: a dropped writer abandons the merge its commit started, and segments pile up.
+        dam_search::IndexPool::release(writer)
+            .map_err(|e| Error::Transient(format!("finishing the index merge: {e}")))
+    })
+    .await
+    .map_err(|e| Error::Transient(format!("the index commit task failed: {e}")))??;
 
-    let document = dam_search::AssetDocument {
-        asset_id,
-        filename,
-        deleted,
-        group_ids: groups,
-        values: values.as_object().cloned().unwrap_or_default(),
-    };
-    guard
-        .add_document(document.to_tantivy(&schema))
-        .map_err(|e| Error::Transient(format!("adding the document: {e}")))?;
-    guard
-        .commit()
-        .map_err(|e| Error::Transient(format!("committing the index: {e}")))?;
-
-    tracing::info!(%asset_id, "indexed");
-    Ok(())
+    tracing::info!(indexed = count, "indexed");
+    Ok(found)
 }
 
 /// The tenant's slug, which is what `TenantConn` needs.

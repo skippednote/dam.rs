@@ -2685,3 +2685,32 @@ restore a noncurrent version; it never could, and nothing asks it to. Reversible
 versions stop expiring; only versions already past 30 days are unrecoverable, which is why the window is wide
 rather than tight. The versioned column remains the path to full version management if a requirement ever needs
 it.
+
+## 2026-12-18 — A worker takes a tenant's index writer for one commit, not for its lifetime
+
+**Found by running four workers against one import.** The index pool cached each tenant's `IndexWriter`, and a
+Tantivy writer holds the index's lock file for as long as it exists. Nothing expired the cache entry — §19 said
+writers were "dropped after an idle window", and the code had only a capacity bound — so the first worker to
+index a tenant held that tenant's lock until it exited. Every other worker's index job failed on `LockBusy`,
+was retried five times, and died: 811 dead jobs from a 4,980-asset import, each one an asset missing from search.
+A single worker never shows it, which is why it survived until a backlog made a second worker worth starting.
+
+**The worker now takes a writer per commit** (`IndexPool::writer_for_one_commit`) and gives it back when the job
+ends, so the lock is held for one add and one commit. It is given back through `IndexPool::release`, which waits
+for the merge the commit started, not dropped: dropping a Tantivy writer kills its merge threads, and the first
+version of this change, which dropped it, left one segment per index job — 449 for the same import, each new
+writer opening all of them and holding the lock longer, until jobs began waiting past their limit again. A busy lock is waited on for up to ten seconds rather than failed,
+because a lock held that briefly is contention, not a fault, and a transient failure would put the job into
+exponential backoff for something that clears in milliseconds. Past the wait the job fails as transient and the
+queue's backoff takes over.
+
+**Rejected: an idle timeout on the cached writer.** It would match what §19 described, but `moka` evicts during
+cache activity, not on a timer, so a worker that stops indexing a tenant could keep its lock indefinitely — the
+same failure, made intermittent. **Rejected: a "busy" outcome that re-queues without spending an attempt.** With
+a writer held for a process's lifetime, that loops forever; with a writer held for one commit, the in-job wait
+already covers it.
+
+**The cost** is opening a writer per index job: an allocation and a lock-file round trip, small beside the
+per-document commit the job already does. `damctl reindex` keeps the cached writer, because it is one process
+doing one long job and holding the lock throughout is what it wants. Reversible: yes — the cached path still
+exists, and switching the worker back is one call.
