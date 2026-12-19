@@ -95,12 +95,14 @@ const BUDGETS: &[Budget] = &[
         route: "thumbnail (/d/)",
         statements: 7,
     },
-    // Target ~0 (audit P7). What a revisited grid costs per tile: zero when the grid hands back the URL the
-    // browser already has and the redirect may be cached, and a full delivery otherwise. Today the token is
-    // minted from `now` and the redirect is `no-store`, so every revisit pays the first-view cost again.
+    // Target ~0 (audit P7), met. What a revisited grid costs per tile: zero when the grid hands back the URL
+    // the browser already has and the redirect may be cached, and a full delivery otherwise. Was 7: the token
+    // was minted from `now` and the redirect was `no-store`, so every revisit paid the first-view cost again.
+    // Now a preview URL is minted from the hour and versioned by its rendition, and its redirect is
+    // `private, max-age` (`delivery::PREVIEW_MAX_AGE`).
     Budget {
         route: "thumbnail revisit",
-        statements: 7,
+        statements: 0,
     },
     // Target ≤ 5 (audit P4): `caller::authorize` alone is 7 for an administrator, and `/me` adds the one
     // identity read.

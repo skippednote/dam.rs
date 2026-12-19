@@ -1528,6 +1528,83 @@ async fn a_preview_of_an_unlicensed_asset_is_delivered(f: &Fixture) {
     );
 }
 
+/// The `X-Amz-Expires` a presigned redirect carries, from the fake store's URL shape.
+fn presigned_for(response: &axum::http::Response<Body>) -> u64 {
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("a Location header");
+    location
+        .split(['?', '&'])
+        .find_map(|pair| pair.strip_prefix("X-Amz-Expires="))
+        .and_then(|secs| secs.parse().ok())
+        .unwrap_or_else(|| panic!("no X-Amz-Expires in {location}"))
+}
+
+fn cache_control(response: &axum::http::Response<Body>) -> String {
+    response
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .expect("Cache-Control")
+        .to_owned()
+}
+
+async fn a_preview_redirect_may_be_kept_by_the_browser_that_asked(f: &Fixture) {
+    // A grid revisited is sixty thumbnails the browser drew seconds ago. With the redirect `no-store`, every one
+    // was a fresh delivery; a preview may now be kept, privately and briefly, and the presigned URL it points at
+    // outlives the cache entry so a reused redirect still lands.
+    let asset_id = asset_with_bytes(f, "preview-cached").await;
+    let preview = mint_preview(asset_id, "web-2048", Some(Uuid::from_u128(0x1de)));
+    let response = get(&f.app, &preview).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let max_age = delivery::PREVIEW_MAX_AGE.as_secs();
+    assert_eq!(
+        cache_control(&response),
+        format!("private, max-age={max_age}")
+    );
+    assert!(
+        presigned_for(&response) > max_age,
+        "a cached redirect must not outlive the URL it points at"
+    );
+
+    // Never past the token: one with five minutes left is kept for five minutes.
+    let ending = dam_core::signed_url::sign(
+        &Keyring::single("k1", Secret::new("a-signing-key".to_owned())),
+        &dam_core::signed_url::DeliveryClaim {
+            purpose: dam_core::signed_url::Purpose::InternalPreview,
+            tenant_id: TENANT,
+            asset_id,
+            transform: "web-2048".to_owned(),
+            channel: "internal".to_owned(),
+            territory: "WORLD".to_owned(),
+            identity_id: Some(Uuid::from_u128(0x1de)),
+            share_link_id: None,
+            expires_at: now() + Duration::minutes(5),
+            key_id: String::new(),
+        },
+    )
+    .expect("sign");
+    let response = get(&f.app, &ending).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(cache_control(&response), "private, max-age=300");
+
+    // A download is unchanged: not kept, and a presignature of seconds.
+    licence(f, asset_id, None).await;
+    let download = mint_directly(
+        f,
+        asset_id,
+        "web-2048",
+        &web(),
+        now() + Duration::minutes(5),
+    );
+    let response = get(&f.app, &download).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(cache_control(&response), "private, no-store");
+    assert_eq!(presigned_for(&response), delivery::PRESIGN_TTL.as_secs());
+}
+
 async fn a_preview_of_the_original_is_refused(f: &Fixture) {
     // Restriction one. The original is the thing a licence is *about*, so an internal preview may never name
     // it — and this is checked at delivery as well as at the mint, because a token minted before a restriction
@@ -1678,6 +1755,7 @@ async fn the_delivery_chokepoint_holds() {
     a_token_ttl_is_clamped_rather_than_refused(&f).await;
 
     a_preview_of_an_unlicensed_asset_is_delivered(&f).await;
+    a_preview_redirect_may_be_kept_by_the_browser_that_asked(&f).await;
     a_preview_of_the_original_is_refused(&f).await;
     a_preview_with_no_identity_is_refused(&f).await;
     a_preview_token_cannot_carry_a_share_link(&f).await;

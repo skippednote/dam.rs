@@ -22,6 +22,8 @@
 //! the rights check, so [`PRESIGN_TTL`] is seconds rather than minutes: long enough for a browser to follow
 //! a redirect, short enough that a captured URL is useless.
 //!
+//! An internal preview is the one exception, and a bounded one: see [`PREVIEW_MAX_AGE`].
+//!
 //! ## An internal preview goes through the same chokepoint and is not a distribution
 //!
 //! `Purpose::InternalPreview` (A.7) skips the *rights verdict* and nothing else. It is still a signed token,
@@ -61,6 +63,27 @@ use uuid::Uuid;
 /// Seconds, not minutes. The redirect hands the caller a credential the rights check can no longer
 /// supervise, so the window is sized for a browser following a `302` and nothing else.
 pub const PRESIGN_TTL: Duration = Duration::from_secs(30);
+
+/// How long the browser that asked may reuse an internal preview's redirect, at most.
+///
+/// A grid is sixty thumbnails, and without this every visit to it — every back button, every page of an
+/// infinite scroll returned to — was sixty fresh deliveries, each a token check and a transaction, for
+/// pictures the browser had shown seconds before. The asset endpoints now hand out the same preview URL all
+/// hour (`assets::MINT_STEP`), so the browser can key a cache on it; this lets it.
+///
+/// Bounded the same way everything else here is, by what the reuse could hand out after it should not.
+/// `private`, so no shared cache holds it. Previews only: a preview is never rights-checked (A.7), so caching
+/// one skips no verdict that could have changed, and a distribution redirect stays `no-store` with a
+/// [`PRESIGN_TTL`] of seconds. What a cached preview *can* outlive is the asset's deletion or the tenant's
+/// suspension, by at most this long, in the one browser that already displayed it; and never the token's own
+/// expiry, which caps it.
+pub const PREVIEW_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// How much longer than [`PREVIEW_MAX_AGE`] a preview's presigned URL lives.
+///
+/// The cached redirect is only useful if the URL it points at still works when it is reused, so the
+/// presignature has to outlast the cache entry, by enough to cover a reuse at the last second of it.
+const PREVIEW_PRESIGN_SLACK: Duration = Duration::from_secs(60);
 
 /// The longest a delivery token may be valid for.
 ///
@@ -854,9 +877,27 @@ pub async fn deliver(
     // served-at stamp for bytes that were denied would be a lie in the one column tiering trusts.
     tenant.commit().await?;
 
+    // How long the browser may reuse this redirect: an internal preview for up to `PREVIEW_MAX_AGE`, never past
+    // the token's expiry; anything else not at all.
+    let reuse = if claim.purpose == Purpose::InternalPreview {
+        let left = (claim.expires_at - now)
+            .to_std()
+            .unwrap_or(Duration::ZERO)
+            .min(PREVIEW_MAX_AGE);
+        // Whole seconds, because that is what `max-age` can say; a token with less than one left is not reused.
+        Duration::from_secs(left.as_secs())
+    } else {
+        Duration::ZERO
+    };
+    let presign_for = if reuse.is_zero() {
+        PRESIGN_TTL
+    } else {
+        reuse + PREVIEW_PRESIGN_SLACK
+    };
+
     let url = state
         .store
-        .presign_get(&key, PRESIGN_TTL)
+        .presign_get(&key, presign_for)
         .await
         .map_err(|error| {
             tracing::error!(%error, "presigning a delivery URL");
@@ -869,10 +910,16 @@ pub async fn deliver(
         url.parse().map_err(|_| Refusal::Internal)?,
     );
     // Never cached by a shared cache. The URL embeds a credential and the verdict behind it can change at
-    // any moment, so a proxy holding this redirect would serve access after it was withdrawn.
+    // any moment, so a proxy holding this redirect would serve access after it was withdrawn. A preview may be
+    // kept by the browser that asked, for the reasons on `PREVIEW_MAX_AGE`.
+    let cache_control = if reuse.is_zero() {
+        "private, no-store".to_owned()
+    } else {
+        format!("private, max-age={}", reuse.as_secs())
+    };
     headers.insert(
         header::CACHE_CONTROL,
-        "private, no-store".parse().map_err(|_| Refusal::Internal)?,
+        cache_control.parse().map_err(|_| Refusal::Internal)?,
     );
     Ok((StatusCode::FOUND, headers).into_response())
 }

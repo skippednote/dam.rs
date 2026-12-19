@@ -243,9 +243,13 @@ pub async fn page(
         .iter()
         .map(|row| {
             let mut summary = crate::assets::summary_with_extras(row, &[], &with_attachments);
-            if with_thumbnails.contains(&row.id) {
-                summary.thumbnail_url =
-                    crate::assets::thumbnail_url(state.delivery.as_deref(), &caller, row.id);
+            if let Some(rendition) = with_thumbnails.get(&row.id) {
+                summary.thumbnail_url = crate::assets::thumbnail_url(
+                    state.delivery.as_deref(),
+                    &caller,
+                    row.id,
+                    *rendition,
+                );
             }
             summary
         })

@@ -219,9 +219,13 @@ pub async fn run(
                 .iter()
                 .map(|row| {
                     let mut summary = crate::assets::summary_with_engagement(row, &engagement);
-                    if with_thumbnails.contains(&row.id) {
-                        summary.thumbnail_url =
-                            crate::assets::thumbnail_url(state.delivery.as_deref(), caller, row.id);
+                    if let Some(rendition) = with_thumbnails.get(&row.id) {
+                        summary.thumbnail_url = crate::assets::thumbnail_url(
+                            state.delivery.as_deref(),
+                            caller,
+                            row.id,
+                            *rendition,
+                        );
                     }
                     summary
                 })
@@ -282,9 +286,13 @@ pub async fn run(
         // in whatever order it likes. The window is at most 200 rows.
         if let Some(found) = assets::detail(conn.executor(), &caller.predicate, *asset_id).await? {
             let mut summary = crate::assets::summary_with_engagement(&found.summary, &engagement);
-            if with_thumbnails.contains(asset_id) {
-                summary.thumbnail_url =
-                    crate::assets::thumbnail_url(state.delivery.as_deref(), caller, *asset_id);
+            if let Some(rendition) = with_thumbnails.get(asset_id) {
+                summary.thumbnail_url = crate::assets::thumbnail_url(
+                    state.delivery.as_deref(),
+                    caller,
+                    *asset_id,
+                    *rendition,
+                );
             }
             items.push(summary);
         }

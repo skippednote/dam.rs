@@ -285,10 +285,14 @@ async fn sides_for(
     Ok(rows
         .into_iter()
         .map(|(asset_id, filename, mime, bytes)| {
-            let thumbnail_url = with_thumbnails
-                .contains(&asset_id)
-                .then(|| crate::assets::thumbnail_url(state.delivery.as_deref(), caller, asset_id))
-                .flatten();
+            let thumbnail_url = with_thumbnails.get(&asset_id).and_then(|rendition| {
+                crate::assets::thumbnail_url(
+                    state.delivery.as_deref(),
+                    caller,
+                    asset_id,
+                    *rendition,
+                )
+            });
             (
                 asset_id,
                 Side {
