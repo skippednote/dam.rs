@@ -122,6 +122,16 @@ pub struct Authenticated {
     pub api_key_id: Uuid,
     /// The key's scopes. Empty means unscoped.
     pub scopes: Vec<String>,
+    /// The identity's membership of the key's tenant, read in the same statement as the key. `None` for a
+    /// machine key, or a person who is not (or no longer) a member.
+    pub membership: Option<Membership>,
+}
+
+/// One identity's membership of one tenant: the role names it holds, and whether it administers the tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Membership {
+    pub role_names: Vec<String>,
+    pub is_tenant_admin: bool,
 }
 
 /// Authenticates a presented key.
@@ -170,6 +180,11 @@ pub async fn authenticate(
     // inner join here would have refused every one of them. Allowlisted on `status = 'active'` rather than
     // denylisting `disabled`, so a status added later refuses by default instead of authenticating by
     // omission — which is the direction an auth predicate should fail in.
+    //
+    // **And the membership comes with it**, from the same row. Authorising needs it next, and reading it in a
+    // second statement was one of the round trips every request paid before its handler ran. A `LEFT JOIN`
+    // because a key whose person is not a member still authenticates — it then holds no grants and
+    // `authorize` refuses it, which is where that refusal belongs.
     let row = sqlx::query_as::<
         _,
         (
@@ -179,12 +194,17 @@ pub async fn authenticate(
             Option<Uuid>,
             Vec<String>,
             Option<DateTime<Utc>>,
+            Option<Vec<String>>,
+            Option<bool>,
         ),
     >(
-        "SELECT k.id, k.tenant_id, t.slug, k.identity_id, k.scopes, k.last_used_at \
+        "SELECT k.id, k.tenant_id, t.slug, k.identity_id, k.scopes, k.last_used_at, \
+                m.role_names, m.is_tenant_admin \
          FROM dam_global.api_keys k \
          JOIN dam_global.tenants t ON t.id = k.tenant_id \
          LEFT JOIN dam_global.identities i ON i.id = k.identity_id \
+         LEFT JOIN dam_global.tenant_members m \
+                ON m.tenant_id = k.tenant_id AND m.identity_id = k.identity_id \
          WHERE k.key_hash = $1 \
            AND t.status = 'active' \
            AND k.revoked_at IS NULL \
@@ -196,9 +216,24 @@ pub async fn authenticate(
     .fetch_optional(global)
     .await?;
 
-    let Some((api_key_id, tenant_id, slug, identity_id, scopes, last_used_at)) = row else {
+    let Some((
+        api_key_id,
+        tenant_id,
+        slug,
+        identity_id,
+        scopes,
+        last_used_at,
+        role_names,
+        is_tenant_admin,
+    )) = row
+    else {
         return Ok(None);
     };
+    // `is_tenant_admin` is NOT NULL, so it is present exactly when the membership row is.
+    let membership = is_tenant_admin.map(|is_tenant_admin| Membership {
+        role_names: role_names.unwrap_or_default(),
+        is_tenant_admin,
+    });
 
     // Only when it is already stale — see LAST_USED_RESOLUTION.
     if last_used_at.is_none_or(|at| Utc::now() - at > LAST_USED_RESOLUTION) {
@@ -215,8 +250,116 @@ pub async fn authenticate(
         identity_id,
         api_key_id,
         scopes,
+        membership,
     }))
 }
+
+/// An identity's membership of a tenant, or `None` when it holds none.
+pub async fn membership(
+    global: &PgPool,
+    tenant_id: Uuid,
+    identity_id: Uuid,
+) -> Result<Option<Membership>, Error> {
+    let row = sqlx::query_as::<_, (Vec<String>, bool)>(
+        "SELECT role_names, is_tenant_admin FROM dam_global.tenant_members \
+         WHERE tenant_id = $1 AND identity_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(identity_id)
+    .fetch_optional(global)
+    .await?;
+    Ok(row.map(|(role_names, is_tenant_admin)| Membership {
+        role_names,
+        is_tenant_admin,
+    }))
+}
+
+/// What a membership grants in its tenant, and the rule-based asset groups those grants name.
+#[derive(Debug, Clone)]
+pub struct TenantGrants {
+    pub grants: Grants,
+    /// Every asset group a granted role names that carries a rule predicate, as `(id, key)`. The caller
+    /// refuses a predicate that reaches one (`access::refuse_rule_groups`), which needs to know which they are
+    /// without another round trip once the predicate is compiled.
+    pub rule_groups: Vec<(Uuid, String)>,
+}
+
+/// The grants a membership holds, narrowed by the key's scopes — in at most one statement, and none for an
+/// administrator who holds no roles.
+///
+/// The request path's version of [`grants_for`]. That function reads the membership again and the roles
+/// through a [`crate::TenantConn`], which is a transaction of its own (`BEGIN`, the namespace check, `SET
+/// LOCAL`, `COMMIT`) opened only to read one table; with the membership already in hand from
+/// [`authenticate`], the roles are one read on the global pool with the tenant's schema named outright.
+/// Naming it is safe for the reason `TenantConn` gives for interpolating it: the schema name is built from a
+/// [`TenantSlug`], which only admits `[a-z0-9_]`. A tenant whose schema is missing fails the read, as the
+/// namespace check would have.
+///
+/// Nothing is cached. Every request reads the key, the membership and the roles as they are now, so revoking
+/// a key, removing a member or editing a role takes effect on the next request.
+pub async fn tenant_grants(
+    global: &PgPool,
+    tenant: &TenantSlug,
+    membership: Option<&Membership>,
+    scopes: &[&str],
+) -> Result<TenantGrants, Error> {
+    let Some(membership) = membership else {
+        // Not a member. No grants at all — not even read.
+        return Ok(TenantGrants {
+            grants: Grants::from(vec![]),
+            rule_groups: Vec::new(),
+        });
+    };
+
+    let mut roles: Vec<RoleRow> = Vec::new();
+    let mut rule_groups: Vec<(Uuid, String)> = Vec::new();
+    if !membership.role_names.is_empty() {
+        let schema = tenant.schema_name();
+        let rows = sqlx::query_as::<
+            _,
+            (
+                Vec<String>,
+                Vec<Uuid>,
+                bool,
+                Option<DateTime<Utc>>,
+                Option<DateTime<Utc>>,
+                bool,
+                Vec<Uuid>,
+                Vec<String>,
+            ),
+        >(sqlx::AssertSqlSafe(format!(
+            "SELECT r.permissions, r.asset_group_ids, r.all_asset_groups, r.valid_from, r.valid_until, \
+                    r.requires_eula, \
+                    ARRAY(SELECT g.id FROM \"{schema}\".asset_groups g \
+                          WHERE g.id = ANY(r.asset_group_ids) AND g.predicate IS NOT NULL ORDER BY g.key), \
+                    ARRAY(SELECT g.key FROM \"{schema}\".asset_groups g \
+                          WHERE g.id = ANY(r.asset_group_ids) AND g.predicate IS NOT NULL ORDER BY g.key) \
+             FROM \"{schema}\".roles r WHERE r.key = ANY($1)"
+        )))
+        .bind(&membership.role_names)
+        .fetch_all(global)
+        .await?;
+        for (permissions, groups, all, from, until, eula, rule_ids, rule_keys) in rows {
+            rule_groups.extend(rule_ids.into_iter().zip(rule_keys));
+            roles.push((permissions, groups, all, from, until, eula));
+        }
+    }
+
+    Ok(TenantGrants {
+        grants: assemble(membership.is_tenant_admin, roles, scopes),
+        rule_groups,
+    })
+}
+
+/// A role row as the grant assembly reads it.
+type RoleRow = (
+    Vec<String>,
+    Vec<Uuid>,
+    bool,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    bool,
+);
 
 /// Loads the grants an identity holds in a tenant, narrowed by the key's scopes.
 ///
@@ -238,20 +381,31 @@ pub async fn grants_for<'e, E>(
 where
     E: sqlx::PgExecutor<'e>,
 {
-    let membership = sqlx::query_as::<_, (Vec<String>, bool)>(
-        "SELECT role_names, is_tenant_admin FROM dam_global.tenant_members \
-         WHERE tenant_id = $1 AND identity_id = $2",
-    )
-    .bind(tenant_id)
-    .bind(identity_id)
-    .fetch_optional(global)
-    .await?;
-
-    let Some((role_names, is_tenant_admin)) = membership else {
+    let Some(membership) = membership(global, tenant_id, identity_id).await? else {
         // Not a member. No grants at all — not even read.
         return Ok(Grants::from(vec![]));
     };
 
+    let mut roles: Vec<RoleRow> = Vec::new();
+    if !membership.role_names.is_empty() {
+        roles = sqlx::query_as::<_, RoleRow>(
+            "SELECT permissions, asset_group_ids, all_asset_groups, valid_from, valid_until, \
+                    requires_eula \
+             FROM roles WHERE key = ANY($1)",
+        )
+        .bind(&membership.role_names)
+        .fetch_all(tenant)
+        .await?;
+    }
+    Ok(assemble(membership.is_tenant_admin, roles, scopes))
+}
+
+/// Turns a membership's administrator flag and role rows into grants, narrowed by the key's scopes.
+///
+/// One function for [`grants_for`] and [`tenant_grants`], which read the same rows by different routes: two
+/// assemblies would be two places to decide what an administrator holds or how a scope narrows, and they would
+/// drift.
+fn assemble(is_tenant_admin: bool, roles: Vec<RoleRow>, scopes: &[&str]) -> Grants {
     let mut grants: Vec<Grant> = Vec::new();
 
     if is_tenant_admin {
@@ -273,50 +427,23 @@ where
         });
     }
 
-    if !role_names.is_empty() {
-        // A membership can name a role that has since been deleted. Those simply contribute nothing:
-        // failing the whole request would lock a user out over an administrator's tidy-up.
-        let rows = sqlx::query_as::<
-            _,
-            (
-                Vec<String>,
-                Vec<Uuid>,
-                bool,
-                Option<DateTime<Utc>>,
-                Option<DateTime<Utc>>,
-                bool,
-            ),
-        >(
-            "SELECT permissions, asset_group_ids, all_asset_groups, valid_from, valid_until, \
-                    requires_eula \
-             FROM roles WHERE key = ANY($1)",
-        )
-        .bind(&role_names)
-        .fetch_all(tenant)
-        .await?;
-
-        for (
+    // A membership can name a role that has since been deleted. Those simply contribute nothing: failing the
+    // whole request would lock a user out over an administrator's tidy-up.
+    for (permissions, asset_group_ids, all_asset_groups, valid_from, valid_until, requires_eula) in
+        roles
+    {
+        grants.push(Grant {
             permissions,
             asset_group_ids,
             all_asset_groups,
             valid_from,
             valid_until,
             requires_eula,
-        ) in rows
-        {
-            grants.push(Grant {
-                permissions,
-                asset_group_ids,
-                all_asset_groups,
-                valid_from,
-                valid_until,
-                requires_eula,
-                // Resolved from the caller's acceptance record by the API layer; a role only says an
-                // acceptance is required. Defaulting to `false` keeps the gate closed until something
-                // actively opens it.
-                eula_accepted: false,
-            });
-        }
+            // Resolved from the caller's acceptance record by the API layer; a role only says an
+            // acceptance is required. Defaulting to `false` keeps the gate closed until something
+            // actively opens it.
+            eula_accepted: false,
+        });
     }
 
     // Scopes intersect. Applied after the roles are assembled so a scope can only remove.
@@ -331,7 +458,7 @@ where
         grants.retain(|grant| !grant.permissions.is_empty());
     }
 
-    Ok(Grants::from(grants))
+    Grants::from(grants)
 }
 
 #[cfg(test)]

@@ -90,6 +90,30 @@ pub async fn check_groups_are_renderable(
     .fetch_all(&mut *conn)
     .await?;
 
+    refuse(rule_based)
+}
+
+/// [`check_groups_are_renderable`], from rule-based groups already read alongside the roles.
+///
+/// The request path reads every rule-based group its roles name in the same statement as the roles
+/// (`auth::tenant_grants`), so the check is a set intersection with the compiled predicate rather than
+/// another query. The answer is the same: a predicate that reaches a rule-based group is refused, naming it.
+pub fn refuse_rule_groups(
+    predicate: &AccessPredicate,
+    rule_groups: &[(uuid::Uuid, String)],
+) -> Result<(), Error> {
+    if predicate.all_groups() || predicate.allowed_groups().is_empty() {
+        return Ok(());
+    }
+    let reached: std::collections::BTreeSet<&str> = rule_groups
+        .iter()
+        .filter(|(id, _)| predicate.allowed_groups().contains(id))
+        .map(|(_, key)| key.as_str())
+        .collect();
+    refuse(reached.into_iter().map(str::to_owned).collect())
+}
+
+fn refuse(rule_based: Vec<String>) -> Result<(), Error> {
     if rule_based.is_empty() {
         Ok(())
     } else {
