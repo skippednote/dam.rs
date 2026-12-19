@@ -193,13 +193,14 @@ async fn logo_link(
     };
     let rendered =
         dam_db::derivatives::which_have(conn, &[logo], &crate::assets::thumb_op_hash()).await?;
-    if !rendered.contains(&logo) {
+    let Some(rendition) = rendered.get(&logo) else {
         return Ok(None);
-    }
+    };
     Ok(crate::assets::thumbnail_url(
         state.delivery.as_deref(),
         caller,
         logo,
+        *rendition,
     ))
 }
 

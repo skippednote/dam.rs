@@ -386,9 +386,13 @@ async fn read_list(
             dam_db::assets::detail(conn.executor(), &caller.predicate, *asset_id).await?
         {
             let mut summary = crate::assets::summary_with_engagement(&found.summary, &engaged);
-            if with_thumbnails.contains(asset_id) {
-                summary.thumbnail_url =
-                    crate::assets::thumbnail_url(state.delivery.as_deref(), &caller, *asset_id);
+            if let Some(rendition) = with_thumbnails.get(asset_id) {
+                summary.thumbnail_url = crate::assets::thumbnail_url(
+                    state.delivery.as_deref(),
+                    &caller,
+                    *asset_id,
+                    *rendition,
+                );
             }
             items.push(summary);
         }

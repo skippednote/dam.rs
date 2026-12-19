@@ -209,23 +209,29 @@ where
     Ok(rows.into_iter().collect())
 }
 
-/// Which of `asset_ids` already have a derivative under `op_hash`.
+/// Which of `asset_ids` already have a derivative under `op_hash`, and which derivative row each one is.
 ///
 /// One query for a whole page. The asset endpoints ask "which of these sixty have a thumbnail" in order to
 /// decide which get a URL, and asking per asset is sixty round trips for what one `= ANY` answers.
+///
+/// The row's id comes back with the answer because it versions the preview URL built from it. A browser may
+/// keep a preview's redirect (see `delivery::PREVIEW_MAX_AGE`), so the URL a page hands out has to change when
+/// the bytes behind it do — and they change exactly when the row does. A rendition under `(asset_id, op_hash)`
+/// is written once and never rewritten in place (only the master proxy is, and it is not a preview), so a
+/// re-render after an eviction or a recipe change is a new row with a new id.
 pub async fn which_have<'e, E>(
     executor: E,
     asset_ids: &[Uuid],
     op_hash: &str,
-) -> Result<std::collections::HashSet<Uuid>, Error>
+) -> Result<std::collections::HashMap<Uuid, Uuid>, Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
     if asset_ids.is_empty() {
-        return Ok(std::collections::HashSet::new());
+        return Ok(std::collections::HashMap::new());
     }
-    let rows: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT asset_id FROM derivatives WHERE asset_id = ANY($1) AND op_hash = $2",
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT asset_id, id FROM derivatives WHERE asset_id = ANY($1) AND op_hash = $2",
     )
     .bind(asset_ids.to_vec())
     .bind(op_hash)
@@ -234,24 +240,25 @@ where
     Ok(rows.into_iter().collect())
 }
 
-/// Which of `op_hashes` one asset already has.
+/// Which of `op_hashes` one asset already has, and the derivative row for each.
 ///
-/// The single-asset counterpart to [`which_have`]. The detail endpoint wants two recipes for one row, and
-/// asking per recipe is two round trips for information one `= ANY` answers.
+/// The single-asset counterpart to [`which_have`], returning the row id for the same reason. The detail
+/// endpoint wants two recipes for one row, and asking per recipe is two round trips for information one
+/// `= ANY` answers.
 pub async fn which_of<'e, E>(
     executor: E,
     asset_id: Uuid,
     op_hashes: &[&str],
-) -> Result<std::collections::HashSet<String>, Error>
+) -> Result<std::collections::HashMap<String, Uuid>, Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
     if op_hashes.is_empty() {
-        return Ok(std::collections::HashSet::new());
+        return Ok(std::collections::HashMap::new());
     }
     let wanted: Vec<String> = op_hashes.iter().map(|h| (*h).to_owned()).collect();
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT op_hash FROM derivatives WHERE asset_id = $1 AND op_hash = ANY($2)",
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT op_hash, id FROM derivatives WHERE asset_id = $1 AND op_hash = ANY($2)",
     )
     .bind(asset_id)
     .bind(wanted)

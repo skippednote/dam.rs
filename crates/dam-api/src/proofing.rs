@@ -227,16 +227,14 @@ pub async fn round_assets(
         items
             .into_iter()
             .map(|item| RoundAssetView {
-                thumbnail_url: with_thumbnails
-                    .contains(&item.asset_id)
-                    .then(|| {
-                        crate::assets::thumbnail_url(
-                            state.delivery.as_deref(),
-                            &caller,
-                            item.asset_id,
-                        )
-                    })
-                    .flatten(),
+                thumbnail_url: with_thumbnails.get(&item.asset_id).and_then(|rendition| {
+                    crate::assets::thumbnail_url(
+                        state.delivery.as_deref(),
+                        &caller,
+                        item.asset_id,
+                        *rendition,
+                    )
+                }),
                 asset_id: item.asset_id,
                 position: item.position,
                 filename: item.filename,

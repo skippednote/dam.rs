@@ -306,8 +306,9 @@ pub async fn list(
         .iter()
         .map(|row| {
             let mut summary = summary_with_extras(row, &engagement, &with_attachments);
-            if with_thumbnails.contains(&row.id) {
-                summary.thumbnail_url = preview_link(&state, &caller, row.id, thumb_profile().name);
+            if let Some(rendition) = with_thumbnails.get(&row.id) {
+                summary.thumbnail_url =
+                    preview_link(&state, &caller, row.id, thumb_profile().name, *rendition);
             }
             summary
         })
@@ -360,14 +361,21 @@ pub async fn detail(
     let found = found.ok_or(Failure::NotFound)?;
 
     let mut summary = summary_with_engagement(&found.summary, &engagement);
-    if rendered.contains(&thumb_profile().op_hash()) {
-        summary.thumbnail_url = preview_link(&state, &caller, asset_id, thumb_profile().name);
+    if let Some(rendition) = rendered.get(&thumb_profile().op_hash()) {
+        summary.thumbnail_url =
+            preview_link(&state, &caller, asset_id, thumb_profile().name, *rendition);
     }
-    let preview_url = if rendered.contains(&preview_profile().op_hash()) {
-        preview_link(&state, &caller, asset_id, preview_profile().name)
-    } else {
-        None
-    };
+    let preview_url = rendered
+        .get(&preview_profile().op_hash())
+        .and_then(|rendition| {
+            preview_link(
+                &state,
+                &caller,
+                asset_id,
+                preview_profile().name,
+                *rendition,
+            )
+        });
 
     Ok(Json(AssetDetail {
         summary,
@@ -611,7 +619,20 @@ impl From<dam_db::Error> for Failure {
 /// Long enough that a grid the user leaves open and comes back to still renders, short enough that a URL
 /// captured from a browser cache or a shared screenshot stops working the same day. It is well under
 /// `delivery::MAX_TOKEN_TTL`, which clamps it anyway.
+///
+/// Counted from the start of the current [`MINT_STEP`], not from the request, so a URL is valid for between
+/// five and six hours.
 const THUMBNAIL_TTL: chrono::Duration = chrono::Duration::hours(6);
+
+/// How often a preview URL changes when nothing about the asset has.
+///
+/// A token signs its expiry to the second, so a URL minted from `now` is a new URL on every request, and a
+/// browser can cache nothing keyed on it: every revisit of a grid re-fetched every tile's redirect. Minting
+/// from `now` rounded down to the hour makes every page load within the hour hand back the same URL for the
+/// same rendition, which is what lets the redirect behind it be cached (`delivery::PREVIEW_MAX_AGE`). An hour
+/// because the URL then turns over a few times within its own lifetime, and a grid open across the boundary
+/// pays one fresh round per tile, once.
+const MINT_STEP: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 
 /// The profile a lightbox draws.
 fn preview_profile() -> &'static dam_media::profiles::Profile {
@@ -638,8 +659,15 @@ fn preview_link(
     caller: &caller::Caller,
     asset_id: Uuid,
     transform: &str,
+    rendition: Uuid,
 ) -> Option<String> {
-    preview_link_with(state.delivery.as_deref(), caller, asset_id, transform)
+    preview_link_with(
+        state.delivery.as_deref(),
+        caller,
+        asset_id,
+        transform,
+        rendition,
+    )
 }
 
 /// The thumbnail profile's op hash, for asking which of a page's assets have one.
@@ -655,24 +683,42 @@ pub fn thumb_op_hash() -> String {
 ///
 /// The search endpoints hold a `SearchState`, which has no asset state to pass; taking the keyring directly is
 /// what lets both families of endpoint mint the same link through the same code.
+///
+/// `rendition` is the thumbnail's derivative row, as `derivatives::which_have` returns it. It goes into the URL
+/// so the URL changes when the thumbnail does — see [`preview_link_with`].
 #[must_use]
 pub fn thumbnail_url(
     delivery: Option<&crate::delivery::DeliveryState>,
     caller: &caller::Caller,
     asset_id: Uuid,
+    rendition: Uuid,
 ) -> Option<String> {
-    preview_link_with(delivery, caller, asset_id, thumb_profile().name)
+    preview_link_with(delivery, caller, asset_id, thumb_profile().name, rendition)
 }
 
+/// A signed preview URL that stays the same until the rendition changes or the hour turns.
+///
+/// Two things make it stable, and both are needed for a browser to keep the redirect behind it. The token is
+/// minted from the start of the hour ([`MINT_STEP`]) rather than from `now`, so it is byte-for-byte the same
+/// on every request in that hour. And the rendition's row id rides along as `?v=`, so a re-rendered thumbnail
+/// is a different URL and a browser holding the old one's redirect is never asked to reuse it. The `v` is not
+/// signed and need not be: delivery ignores it, and the only thing a forged one can do is miss the caller's
+/// own cache.
 fn preview_link_with(
     delivery: Option<&crate::delivery::DeliveryState>,
     caller: &caller::Caller,
     asset_id: Uuid,
     transform: &str,
+    rendition: Uuid,
 ) -> Option<String> {
+    use chrono::DurationRound as _;
+
     let delivery = delivery?;
     let identity = caller.identity_id;
     let now = delivery.now();
+    // Truncation only fails for an instant out of chrono's range; minting from `now` then is merely a URL that
+    // does not cache, not a wrong one.
+    let minted = now.duration_trunc(MINT_STEP).unwrap_or(now);
 
     // Blocking on the mint would be wrong here: it is HMAC over a few dozen bytes, so it is microseconds, and
     // making it async would mean a page of sixty awaiting sixty futures for no I/O.
@@ -683,9 +729,10 @@ fn preview_link_with(
             transform,
             identity,
             THUMBNAIL_TTL,
-            now,
+            minted,
         )
         .ok()
+        .map(|url| format!("{url}?v={}", rendition.simple()))
 }
 
 /// Engagement for a page of assets, or nothing when there is no person to ask about.

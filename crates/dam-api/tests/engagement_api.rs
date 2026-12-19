@@ -42,6 +42,8 @@ struct Fixture {
     /// A person who may see only `group`.
     scoped_key: String,
     group: Uuid,
+    /// The clock every preview token here is minted against, so a case can move it.
+    clock: dam_core::TestClock,
 }
 
 async fn fixture() -> Fixture {
@@ -89,6 +91,7 @@ async fn fixture() -> Fixture {
     let indexes = std::sync::Arc::new(IndexPool::new(PoolConfig::new(index_dir.path())));
     // A signer on both, because "the grid and the search results agree" turned out to include the *picture*,
     // and with no keyring neither side can mint one — so the disagreement was unassertable here.
+    let clock = dam_core::TestClock::new();
     let delivery = std::sync::Arc::new(
         dam_api::delivery::DeliveryState::new(
             acme.clone(),
@@ -101,7 +104,7 @@ async fn fixture() -> Fixture {
         // A fixed clock, so every preview token this fixture mints uses the same `now`. The panel and the
         // ranked-search path must produce byte-identical thumbnail URLs; on the system clock they mint
         // microseconds apart and occasionally straddle a tick, which is the flake this removes.
-        .with_clock(std::sync::Arc::new(dam_core::TestClock::new())),
+        .with_clock(std::sync::Arc::new(clock.clone())),
     );
     let app = router(EngagementState {
         global: global.clone(),
@@ -130,6 +133,7 @@ async fn fixture() -> Fixture {
         machine_key,
         scoped_key,
         group,
+        clock,
     }
 }
 
@@ -319,6 +323,72 @@ async fn the_engagement_http_contract_holds() {
     a_private_list_is_ordered_by_when_the_caller_added_each_one(&f).await;
     the_private_lists_carry_the_same_thumbnail_the_grid_does(&f, visible).await;
     the_rail_counts_what_the_grid_shows_for_every_syntax(&f).await;
+    // Last: it moves the clock and re-renders the thumbnail the cases above compare.
+    a_thumbnail_url_holds_until_the_hour_turns_or_the_rendition_changes(&f, visible).await;
+}
+
+/// The thumbnail URL a page hands out is the same on every request until the hour turns or the thumbnail is
+/// re-rendered, and different after either.
+///
+/// Both halves matter because delivery lets the browser keep a preview's redirect. Same URL is what makes a
+/// revisited grid cost nothing: a URL minted from `now` was new on every request, so nothing could be cached
+/// on it. Different URL on a re-render is what stops that cache serving the old picture.
+async fn a_thumbnail_url_holds_until_the_hour_turns_or_the_rendition_changes(
+    f: &Fixture,
+    visible: Uuid,
+) {
+    async fn thumbnail(f: &Fixture, asset: Uuid) -> String {
+        let (_, panel) = call(f, "GET", &format!("/assets/{asset}"), &f.key, None).await;
+        panel["thumbnail_url"]
+            .as_str()
+            .unwrap_or_else(|| panic!("an earlier case rendered a thumbnail: {panel}"))
+            .to_owned()
+    }
+
+    let hour = chrono::DateTime::parse_from_rfc3339("2026-03-01T10:00:00Z")
+        .expect("an instant")
+        .with_timezone(&chrono::Utc);
+    f.clock.set(hour + chrono::Duration::minutes(1));
+    let first = thumbnail(f, visible).await;
+    f.clock.set(hour + chrono::Duration::minutes(59));
+    assert_eq!(
+        thumbnail(f, visible).await,
+        first,
+        "within the hour the same rendition must be the same URL, or no browser can cache it"
+    );
+
+    f.clock.set(hour + chrono::Duration::minutes(61));
+    let next_hour = thumbnail(f, visible).await;
+    assert_ne!(next_hour, first, "the token turns over with the hour");
+
+    // Re-rendered: the row is replaced, as an eviction and a re-render would, under the same recipe.
+    let profile = &dam_media::profiles::THUMB_256;
+    sqlx::query("DELETE FROM derivatives WHERE asset_id = $1 AND op_hash = $2")
+        .bind(visible)
+        .bind(profile.op_hash())
+        .execute(&f.acme)
+        .await
+        .expect("the old thumbnail evicted");
+    let rendition: Uuid = sqlx::query_scalar(
+        "INSERT INTO derivatives (id, asset_id, role, profile, op_hash, object_key, mime, bytes) \
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, 'thumb/rerendered.jpg', 'image/jpeg', 5) RETURNING id",
+    )
+    .bind(visible)
+    .bind(profile.role)
+    .bind(profile.name)
+    .bind(profile.op_hash())
+    .fetch_one(&f.acme)
+    .await
+    .expect("a re-rendered thumbnail");
+    let rerendered = thumbnail(f, visible).await;
+    assert_ne!(
+        rerendered, next_hour,
+        "a new rendition must be a new URL, or a browser keeps drawing the old one"
+    );
+    assert!(
+        rerendered.ends_with(&format!("?v={}", rendition.simple())),
+        "the URL names the rendition it is for: {rerendered}"
+    );
 }
 
 /// The rail and the grid must be the same answer, for every query syntax.
