@@ -257,7 +257,10 @@ pub async fn enqueue(pool: &PgPool, spec: JobSpec) -> Result<Uuid, Error> {
 ///   between them, at least one each, and never more than the cap. With hundreds of busy tenants that is one
 ///   each and `heads` already has them, so `candidates` skips the second probe entirely.
 /// - `ranked` gives each candidate its turn: its rank within the tenant, plus whatever the reserve already took
-///   for that tenant. `queue` orders them by turn plus the tenant's running jobs, then priority and age.
+///   for that tenant (`taken`). `queue` orders them by turn plus the tenant's running jobs, then priority and age.
+///   `taken` is a join, not a subquery per candidate: a generic plan guesses the reserve at a tenth of the table,
+///   a per-row subquery over that guess costed the statement in the millions, and past `jit_above_cost` Postgres
+///   JIT-compiles the plan on every execution — 160 ms a claim, measured, to save nothing.
 /// - `urgent` locks in that order, skipping what another claim holds, and stops at the batch. Through an
 ///   ordered array rather than a join, because a join to `jobs` is one the planner may hash — reading the table
 ///   — when it misjudges how few candidates there are, and in a generic plan it always does.
@@ -305,12 +308,16 @@ pub const CLAIM_SQL: &str = concat!(
          ) c \
          WHERE (SELECT n FROM depth) > 1 \
      ), \
+     taken AS ( \
+         SELECT tenant_id, count(*) AS n FROM starved GROUP BY tenant_id \
+     ), \
      ranked AS ( \
          SELECT c.id, c.priority, c.run_after, coalesce(i.n, 0) AS running, \
                 row_number() OVER (PARTITION BY c.tenant_id ORDER BY c.priority, c.run_after, c.id) \
-                    + (SELECT count(*) FROM starved s WHERE s.tenant_id = c.tenant_id) AS turn \
+                    + coalesce(r.n, 0) AS turn \
          FROM candidates c \
          LEFT JOIN inflight i ON i.tenant_id = c.tenant_id \
+         LEFT JOIN taken r ON r.tenant_id = c.tenant_id \
          WHERE c.id NOT IN (SELECT id FROM starved) \
      ), \
      queue AS ( \

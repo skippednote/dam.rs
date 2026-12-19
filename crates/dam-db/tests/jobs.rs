@@ -873,6 +873,17 @@ async fn the_claim_reads_the_indexes_not_the_backlog() {
             problems.push("generic: a sequential scan of jobs".to_owned());
         }
     }
+    // A generic plan that estimates itself expensive is JIT-compiled on every execution once it passes
+    // `jit_above_cost` (100,000 by default): measured at 160 ms a claim against a 0.4 ms plan. The estimate is
+    // all it takes, whatever the plan actually reads.
+    let cost = generic[0]["Plan"]["Total Cost"]
+        .as_f64()
+        .unwrap_or(f64::MAX);
+    if cost >= 100_000.0 {
+        problems.push(format!(
+            "generic: estimated at {cost}, past jit_above_cost, so every claim would be JIT-compiled"
+        ));
+    }
     sqlx::raw_sql("DEALLOCATE claim_probe; RESET plan_cache_mode")
         .execute(&mut *conn)
         .await
