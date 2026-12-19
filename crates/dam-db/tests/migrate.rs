@@ -342,3 +342,165 @@ async fn a_schema_name_that_is_not_a_valid_slug_is_rejected() {
         );
     }
 }
+
+/// A migrated tenant row, as `damctl migrate --all` finds one.
+async fn migrated_tenant(pg: &PostgresHarness, status: &str) -> dam_core::TenantSlug {
+    migrate::global(&pg.url()).await.expect("global");
+    sqlx::query(
+        "INSERT INTO dam_global.tenants \
+         (id, slug, schema_name, display_name, storage_prefix, status) \
+         VALUES (gen_random_uuid(), 'acme', 't_acme', 'Acme', 'acme/', $1)",
+    )
+    .bind(status)
+    .execute(pg.pool())
+    .await
+    .expect("tenant row");
+    migrate::tenant(&pg.url(), "t_acme").await.expect("tenant");
+    dam_core::TenantSlug::new("acme").expect("slug")
+}
+
+async fn status(pool: &PgPool) -> String {
+    sqlx::query_scalar("SELECT status FROM dam_global.tenants WHERE slug = 'acme'")
+        .fetch_one(pool)
+        .await
+        .expect("status")
+}
+
+/// Breaks the tenant's ledger so the next migration fails, and returns what puts it back.
+///
+/// A changed checksum on an applied migration is the failure sqlx refuses outright, so it fails the run the same
+/// way every time without needing a migration that is broken on purpose.
+async fn break_ledger(pool: &PgPool) -> Vec<u8> {
+    let checksum: Vec<u8> =
+        sqlx::query_scalar("SELECT checksum FROM t_acme._sqlx_migrations WHERE version = 1")
+            .fetch_one(pool)
+            .await
+            .expect("checksum");
+    sqlx::query("UPDATE t_acme._sqlx_migrations SET checksum = '\\x00' WHERE version = 1")
+        .execute(pool)
+        .await
+        .expect("tamper");
+    checksum
+}
+
+async fn mend_ledger(pool: &PgPool, checksum: Vec<u8>) {
+    sqlx::query("UPDATE t_acme._sqlx_migrations SET checksum = $1 WHERE version = 1")
+        .bind(checksum)
+        .execute(pool)
+        .await
+        .expect("mend");
+}
+
+#[tokio::test]
+async fn a_tenant_that_failed_to_migrate_is_active_again_once_it_migrates() {
+    // `migration_failed` is refused by auth. A tenant marked so by one bad run stayed refused after the next run
+    // migrated it cleanly, until somebody edited the row by hand.
+    let pg = PostgresHarness::start().await.expect("start");
+    let slug = migrated_tenant(&pg, "active").await;
+
+    let checksum = break_ledger(pg.pool()).await;
+    migrate::provisioned_tenant(pg.pool(), &pg.url(), &slug)
+        .await
+        .expect_err("a tampered ledger fails the migration");
+    assert_eq!(status(pg.pool()).await, "migration_failed");
+
+    mend_ledger(pg.pool(), checksum).await;
+    migrate::provisioned_tenant(pg.pool(), &pg.url(), &slug)
+        .await
+        .expect("the next run migrates it");
+    assert_eq!(
+        status(pg.pool()).await,
+        "active",
+        "a successful migration clears the failure"
+    );
+}
+
+#[tokio::test]
+async fn a_suspended_tenant_stays_suspended_whatever_its_migration_does() {
+    // Marking a suspended tenant `migration_failed` would lose the suspension, and clearing that mark on the next
+    // success would then make it `active`: a migration run would unsuspend a tenant.
+    let pg = PostgresHarness::start().await.expect("start");
+    let slug = migrated_tenant(&pg, "suspended").await;
+
+    let checksum = break_ledger(pg.pool()).await;
+    migrate::provisioned_tenant(pg.pool(), &pg.url(), &slug)
+        .await
+        .expect_err("a tampered ledger fails the migration");
+    assert_eq!(status(pg.pool()).await, "suspended");
+
+    mend_ledger(pg.pool(), checksum).await;
+    migrate::provisioned_tenant(pg.pool(), &pg.url(), &slug)
+        .await
+        .expect("migrates");
+    assert_eq!(status(pg.pool()).await, "suspended");
+}
+
+#[tokio::test]
+async fn a_tenant_migration_stuck_behind_a_lock_gives_up() {
+    // A migration waiting for a lock does not wait alone: everything after it on that table queues behind it, so
+    // a migration stuck behind one long query stalls the tenant's traffic for as long as it waits. It should fail
+    // and be retried instead. The ledger is the table every run reads first, so locking it stands in for any
+    // table a migration needs.
+    let pg = PostgresHarness::start().await.expect("start");
+    migrated_tenant(&pg, "active").await;
+
+    let mut holder = pg.pool().begin().await.expect("begin");
+    sqlx::query("LOCK TABLE t_acme._sqlx_migrations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .expect("lock");
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        migrate::tenant(&pg.url(), "t_acme"),
+    )
+    .await
+    .expect("the migration gave up on the lock rather than waiting for it");
+    let error = outcome.expect_err("it cannot run while the ledger is locked");
+    assert!(error.to_string().contains("lock timeout"), "{error}");
+
+    holder.rollback().await.expect("release");
+}
+
+#[tokio::test]
+async fn a_migration_waits_for_another_to_finish_rather_than_timing_out() {
+    // sqlx serialises migrations with one advisory lock per database, shared by every tenant. A provisioning that
+    // arrives during a fleet migration has to wait for it, so the lock timeout must not apply to that wait.
+    use sqlx::Connection;
+    use sqlx::migrate::Migrate;
+
+    let pg = PostgresHarness::start().await.expect("start");
+    migrated_tenant(&pg, "active").await;
+
+    let mut other = sqlx::PgConnection::connect(&pg.url())
+        .await
+        .expect("connect");
+    other
+        .lock()
+        .await
+        .expect("another migration holds the lock");
+
+    // Joined in this task rather than spawned: the migrator's future is not `Send` for every lifetime sqlx's
+    // `Acquire` bound asks about, which `tokio::spawn` needs.
+    let url = pg.url();
+    let started = std::time::Instant::now();
+    let migration = async {
+        let outcome = migrate::tenant(&url, "t_acme").await;
+        (outcome, started.elapsed())
+    };
+    let release = async {
+        // Longer than the lock timeout.
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+        other.unlock().await.expect("the other migration finishes");
+    };
+    let ((outcome, took), ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(migration, release)
+    })
+    .await
+    .expect("it runs once the lock is free");
+    outcome.expect("it waited out the other migration instead of timing out");
+    assert!(
+        took >= std::time::Duration::from_secs(7),
+        "it waited while the lock was held: {took:?}"
+    );
+}
