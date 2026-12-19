@@ -484,7 +484,7 @@ async fn a_pinned_collection_keeps_its_assets_hot(f: &Fixture) {
     .await
     .expect("load")
     .expect("a policy");
-    let candidates = dam_db::tiering::candidates(&mut *conn, &policy, origin())
+    let candidates = dam_db::tiering::candidates(&mut conn, &policy, origin())
         .await
         .expect("candidates");
     let pinned = candidates
@@ -637,11 +637,11 @@ async fn an_original_with_nothing_to_show_is_not_archived(f: &Fixture) {
     // The plan says why, in words an operator can act on: wait for the worker, or look at why it has not run.
     {
         let mut conn = f.tenant.acquire().await.expect("connection");
-        let policy = dam_db::tiering::policy(&mut *conn, id)
+        let policy = dam_db::tiering::policy(&mut conn, id)
             .await
             .expect("policy")
             .expect("exists");
-        let candidates = dam_db::tiering::candidates(&mut *conn, &policy, origin())
+        let candidates = dam_db::tiering::candidates(&mut conn, &policy, origin())
             .await
             .expect("candidates");
         let of = |key: &Key| {
