@@ -218,7 +218,12 @@ jobs:
           tools: composer
       - name: build a throwaway Drupal site
         run: |
-          composer create-project drupal/recommended-project site --no-interaction --no-progress
+          # Pinned to the major the module declares (composer.json `drupal/core: ^11`, and
+          # `core_version_requirement: ^11` in every *.info.yml). Unpinned, this resolved to the
+          # newest release, Drupal 12, which needs PHP >= 8.5 while this job runs 8.3, so the job
+          # failed on every PR for a reason unrelated to the change. Moving to Drupal 12 is a
+          # deliberate change: widen the module's constraints, bump PHP here, then bump this pin.
+          composer create-project drupal/recommended-project:^11 site --no-interaction --no-progress
           cd site
           composer config --no-plugins allow-plugins true
           composer require --dev drupal/core-dev --with-all-dependencies --no-interaction --no-progress
