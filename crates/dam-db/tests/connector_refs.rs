@@ -463,6 +463,18 @@ async fn placement(pool: &PgPool, asset_id: Uuid, class: &str) {
     .execute(pool)
     .await
     .expect("placement");
+    // With a proxy, so the policy below (Glacier, which needs a restore to read) is allowed to move it. An
+    // original with nothing to show stays out of a restore-only class on its own account, and that pin would
+    // stand in front of the connector's pin these cases are about.
+    sqlx::query(
+        "INSERT INTO derivatives (id, asset_id, role, profile, op_hash, object_key, mime, bytes) \
+         VALUES (gen_random_uuid(), $1, 'proxy', 'web-2048', 'op', $2, 'image/jpeg', 10)",
+    )
+    .bind(asset_id)
+    .bind(format!("acme/p/{asset_id}"))
+    .execute(pool)
+    .await
+    .expect("proxy");
 }
 
 async fn policy(pool: &PgPool) -> dam_db::tiering::Policy {

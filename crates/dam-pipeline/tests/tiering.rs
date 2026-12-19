@@ -96,6 +96,7 @@ async fn the_archival_lifecycle_holds() {
     an_interface_derivative_is_never_tiered(&f).await;
     an_object_younger_than_the_policy_waits(&f).await;
     a_second_hop_waits_for_the_minimum_duration(&f).await;
+    an_original_with_nothing_to_show_is_not_archived(&f).await;
     a_policy_pointing_at_another_pool_does_not_move_anything(&f).await;
     a_run_records_what_it_did(&f).await;
 
@@ -281,6 +282,20 @@ async fn asset(f: &Fixture, label: &str) -> Uuid {
     .await
     .expect("asset");
     id
+}
+
+/// A master proxy for the asset behind `key`, as derive records one.
+async fn proxy(f: &Fixture, key: &Key) {
+    sqlx::query(
+        "INSERT INTO derivatives (id, asset_id, role, profile, op_hash, object_key, mime, bytes) \
+         SELECT gen_random_uuid(), asset_id, 'proxy', 'web-2048', 'op', 'acme/p/' || md5(object_key), \
+                'image/jpeg', 10 \
+         FROM object_placements WHERE object_key = $1",
+    )
+    .bind(key.as_str())
+    .execute(&f.tenant)
+    .await
+    .expect("proxy");
 }
 
 /// A policy that archives originals idle for ninety days.
@@ -469,7 +484,7 @@ async fn a_pinned_collection_keeps_its_assets_hot(f: &Fixture) {
     .await
     .expect("load")
     .expect("a policy");
-    let candidates = dam_db::tiering::candidates(&mut conn, &policy, origin())
+    let candidates = dam_db::tiering::candidates(&mut *conn, &policy, origin())
         .await
         .expect("candidates");
     let pinned = candidates
@@ -542,6 +557,9 @@ async fn an_object_younger_than_the_policy_waits(f: &Fixture) {
 /// Glacier IR charges for, or the tenant pays both minimums for one object.
 async fn a_second_hop_waits_for_the_minimum_duration(f: &Fixture) {
     let key = Key::new("acme/o/cc/dd/cold".to_owned()).expect("key");
+    // Deep Archive needs a restore to read, so only an original with a proxy may go there — see
+    // `an_original_with_nothing_to_show_is_not_archived`. This case is about the billing counter.
+    proxy(f, &key).await;
     sqlx::query(
         "INSERT INTO lifecycle_policies \
            (id, name, applies_to, idle_days, action, target_pool_id, target_class, dry_run, enabled) \
@@ -571,6 +589,115 @@ async fn a_second_hop_waits_for_the_minimum_duration(f: &Fixture) {
         "DEEP_ARCHIVE",
         "and once the counter has elapsed it proceeds",
     );
+    disable_all(f).await;
+}
+
+/// §2: only an original with a proxy goes cold.
+///
+/// The scan never checked. A video, an audio file or a document whose derive had not run — or had run and
+/// produced nothing — could be moved to Glacier or Deep Archive, and every surface that shows it then had
+/// nothing to draw for up to 48 hours. Held back until a proxy exists, *or* until derive has recorded that
+/// nothing can draw the file: an MP3 has no preview to protect, and waiting for one would pin it forever.
+/// Glacier IR needs no restore, so a move there is not held.
+async fn an_original_with_nothing_to_show_is_not_archived(f: &Fixture) {
+    let waiting = object(
+        f,
+        "acme/o/zz/aa/no-proxy",
+        4096,
+        origin() - Duration::days(300),
+    )
+    .await;
+    let rendered = object(
+        f,
+        "acme/o/zz/bb/has-proxy",
+        4096,
+        origin() - Duration::days(300),
+    )
+    .await;
+    proxy(f, &rendered).await;
+    let silent = object(
+        f,
+        "acme/o/zz/cc/voice-memo",
+        4096,
+        origin() - Duration::days(300),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE assets SET mime = 'audio/mpeg', \
+                no_preview_reason = 'no renderer can read this: not a known file format' \
+          WHERE id = (SELECT asset_id FROM object_placements WHERE object_key = $1)",
+    )
+    .bind(silent.as_str())
+    .execute(&f.tenant)
+    .await
+    .expect("verdict");
+
+    let id = policy_with(f, "glacier", false, StorageClass::Glacier, Some(f.pool_id)).await;
+
+    // The plan says why, in words an operator can act on: wait for the worker, or look at why it has not run.
+    {
+        let mut conn = f.tenant.acquire().await.expect("connection");
+        let policy = dam_db::tiering::policy(&mut *conn, id)
+            .await
+            .expect("policy")
+            .expect("exists");
+        let candidates = dam_db::tiering::candidates(&mut *conn, &policy, origin())
+            .await
+            .expect("candidates");
+        let of = |key: &Key| {
+            candidates
+                .iter()
+                .find(|c| c.object_key == *key)
+                .unwrap_or_else(|| panic!("{key:?} is a candidate"))
+        };
+        assert!(of(&waiting).pinned, "an original with no proxy is held");
+        assert!(
+            of(&waiting)
+                .pin_reason
+                .as_deref()
+                .is_some_and(|why| why.contains("no proxy")),
+            "and says why: {:?}",
+            of(&waiting).pin_reason
+        );
+        assert!(!of(&rendered).pinned, "a proxy releases it");
+        assert!(
+            !of(&silent).pinned,
+            "and so does a verdict that there will never be one"
+        );
+    }
+
+    dam_pipeline::tiering::sweep(&f.global, &f.store, &f.slug, origin())
+        .await
+        .expect("sweep");
+    assert_eq!(
+        class_of(f, &waiting).await,
+        "STANDARD",
+        "archived with no proxy, nothing can show this asset until a restore",
+    );
+    assert_eq!(class_of(f, &rendered).await, "GLACIER");
+    assert_eq!(class_of(f, &silent).await, "GLACIER");
+    disable_all(f).await;
+
+    // Glacier IR is read in milliseconds, so it is not a move that leaves anything unviewable.
+    let instant = object(
+        f,
+        "acme/o/zz/dd/instant",
+        4096,
+        origin() - Duration::days(300),
+    )
+    .await;
+    policy_with(
+        f,
+        "glacier ir",
+        false,
+        StorageClass::GlacierIr,
+        Some(f.pool_id),
+    )
+    .await;
+    dam_pipeline::tiering::sweep(&f.global, &f.store, &f.slug, origin())
+        .await
+        .expect("sweep");
+    assert_eq!(class_of(f, &instant).await, "GLACIER_IR");
     disable_all(f).await;
 }
 
