@@ -245,8 +245,12 @@ fn detach(bytes: &[u8], format: &str) -> Option<Vec<u8>> {
 ///
 /// Holds the signer rather than the key material, so nothing here can print a private key — which
 /// matters because a `Debug` on a request context is how credentials reach logs.
+///
+/// `Send + Sync` because the worker runs each job in its own task on a multi-threaded runtime and the identity
+/// sits on the context every job shares. Both constructors' signers already are; a bare `Box<dyn Signer>`
+/// only threw that away.
 pub struct SigningIdentity {
-    signer: Box<dyn Signer>,
+    signer: Box<dyn Signer + Send + Sync>,
     common_name: String,
     ephemeral: bool,
 }
