@@ -30,6 +30,10 @@ const BASE_STORAGE = 'damrs.api_base';
  * origin+cert while avoiding the ~20 top-level path names they share, so a fresh visitor — and an
  * unauthenticated share recipient, who has no localStorage — reaches the API without configuring anything.
  * Falls back to the dev listener during SSR and on localhost. A stored `damrs.api_base` still overrides.
+ *
+ * The dev listener is the API's own default port, `server.port` in `dam-core`'s config. A fallback that names
+ * any other port means a fresh `mise run dev:api` and `dev:web` cannot reach each other until somebody sets
+ * `damrs.api_base` by hand; `session.test.ts` reads the Rust default so the two cannot drift apart again.
  */
 function defaultBase(): string {
 	if (
@@ -39,7 +43,7 @@ function defaultBase(): string {
 	) {
 		return `${window.location.origin}/__api`;
 	}
-	return 'http://127.0.0.1:8099';
+	return 'http://127.0.0.1:8080';
 }
 
 export const DEFAULT_BASE = defaultBase();

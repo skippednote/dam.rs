@@ -89,10 +89,10 @@ async function connectManagement(page: Page): Promise<Recorder> {
 
 	await page.addInitScript(() => {
 		localStorage.setItem('damrs.api_key', 'damrs_test_key');
-		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8099');
+		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8080');
 	});
 
-	await page.route('**/127.0.0.1:8099/**', async (route) => {
+	await page.route('**/127.0.0.1:8080/**', async (route) => {
 		const url = new URL(route.request().url());
 		const method = route.request().method();
 
@@ -199,7 +199,7 @@ async function connectManagement(page: Page): Promise<Recorder> {
 
 /**
  * The recipient side: no localStorage at all, because a recipient has none. The client falls back to its
- * default base (127.0.0.1:8099), which is exactly the address these mocks answer.
+ * default base (127.0.0.1:8080), which is exactly the address these mocks answer.
  */
 async function connectPortal(
 	page: Page,
@@ -210,7 +210,7 @@ async function connectPortal(
 ): Promise<Recorder> {
 	const recorder: Recorder = { created: [], revoked: [], portal: [] };
 
-	await page.route('**/127.0.0.1:8099/**', async (route) => {
+	await page.route('**/127.0.0.1:8080/**', async (route) => {
 		const url = new URL(route.request().url());
 
 		if (url.pathname.startsWith('/share/') && url.pathname.endsWith('/download')) {

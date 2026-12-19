@@ -62,8 +62,8 @@ function asset() {
 		tier: 'hot',
 		rights_state: 'allowed',
 		provenance_state: 'none',
-		thumbnail_url: 'http://127.0.0.1:8099/d/thumb',
-		preview_url: 'http://127.0.0.1:8099/d/preview',
+		thumbnail_url: 'http://127.0.0.1:8080/d/thumb',
+		preview_url: 'http://127.0.0.1:8080/d/preview',
 		tag_confidence: null,
 		is_favourite: false,
 		average_stars: null,
@@ -99,10 +99,10 @@ async function connect(page: Page, options: { comments?: Record<string, unknown>
 
 	await page.addInitScript(() => {
 		localStorage.setItem('damrs.api_key', 'damrs_test_key');
-		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8099');
+		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8080');
 	});
 
-	await page.route('**/127.0.0.1:8099/**', async (route) => {
+	await page.route('**/127.0.0.1:8080/**', async (route) => {
 		const url = new URL(route.request().url());
 		const path = url.pathname;
 

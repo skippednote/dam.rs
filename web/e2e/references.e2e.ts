@@ -65,9 +65,9 @@ type Impact = {
 async function connect(page: Page, impact: Impact) {
 	await page.addInitScript(() => {
 		localStorage.setItem('damrs.api_key', 'damrs_test_key');
-		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8099');
+		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8080');
 	});
-	await page.route('**/127.0.0.1:8099/**', async (route) => {
+	await page.route('**/127.0.0.1:8080/**', async (route) => {
 		const url = new URL(route.request().url());
 		if (url.pathname.endsWith('/references')) {
 			return route.fulfill({ json: impact });

@@ -39,7 +39,7 @@ function summary(index: number) {
 		// and the worker deriving it.
 		thumbnail_url:
 			index === 0
-				? 'http://127.0.0.1:8099/d/absolute-token'
+				? 'http://127.0.0.1:8080/d/absolute-token'
 				: index === 1
 					? '/d/relative-token'
 					: null,
@@ -227,10 +227,10 @@ async function connect(page: Page, options: { blocked?: number } = {}): Promise<
 	// would leave the first render unconnected and the page would show the Settings prompt.
 	await page.addInitScript(() => {
 		localStorage.setItem('damrs.api_key', 'damrs_test_key');
-		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8099');
+		localStorage.setItem('damrs.api_base', 'http://127.0.0.1:8080');
 	});
 
-	await page.route('**/127.0.0.1:8099/**', async (route) => {
+	await page.route('**/127.0.0.1:8080/**', async (route) => {
 		const url = route.request().url();
 		recorder.urls.push(url);
 		const path = new URL(url);
@@ -425,7 +425,7 @@ async function connect(page: Page, options: { blocked?: number } = {}): Promise<
 						is_favourite: false,
 						is_watched: false
 					},
-					preview_url: 'http://127.0.0.1:8099/d/preview-token'
+					preview_url: 'http://127.0.0.1:8080/d/preview-token'
 				}
 			});
 		}
@@ -895,13 +895,13 @@ test('the settings page distinguishes a missing server from a rejected key', asy
 });
 
 test('settings reports a key that authenticates but grants nothing', async ({ page }) => {
-	await page.route('**/127.0.0.1:8099/health', (route) => route.fulfill({ body: 'ok' }));
-	await page.route('**/127.0.0.1:8099/assets*', (route) =>
+	await page.route('**/127.0.0.1:8080/health', (route) => route.fulfill({ body: 'ok' }));
+	await page.route('**/127.0.0.1:8080/assets*', (route) =>
 		route.fulfill({ status: 403, body: '' })
 	);
 	await page.goto('/settings');
 
-	await page.getByLabel('API address').fill('http://127.0.0.1:8099');
+	await page.getByLabel('API address').fill('http://127.0.0.1:8080');
 	await page.getByLabel('API key').fill('damrs_machine_key');
 	await page.getByRole('button', { name: 'Connect' }).click();
 
@@ -1010,7 +1010,7 @@ test('an asset with a thumbnail renders it, and one without says it is processin
 
 	const cells = page.getByRole('gridcell');
 	const first = cells.nth(0).locator('img');
-	await expect(first).toHaveAttribute('src', 'http://127.0.0.1:8099/d/absolute-token');
+	await expect(first).toHaveAttribute('src', 'http://127.0.0.1:8080/d/absolute-token');
 	// Decoded, not merely present: a 404 would still be an `<img>` in the DOM.
 	await expect(first).toHaveJSProperty('naturalWidth', 1);
 
@@ -1037,7 +1037,7 @@ test('a root-relative thumbnail URL is resolved against the API, not the page', 
 	await page.goto('/assets');
 
 	const second = page.getByRole('gridcell').nth(1).locator('img');
-	await expect(second).toHaveAttribute('src', 'http://127.0.0.1:8099/d/relative-token');
+	await expect(second).toHaveAttribute('src', 'http://127.0.0.1:8080/d/relative-token');
 	await expect(second).toHaveJSProperty('naturalWidth', 1);
 });
 
@@ -1083,7 +1083,7 @@ test('the lightbox opens on activate, is a real modal, and steps with the arrow 
 	// The preview, not the thumbnail: `Contain`-fitted, so nothing is cropped out of an image being inspected.
 	await expect(dialog.locator('img')).toHaveAttribute(
 		'src',
-		'http://127.0.0.1:8099/d/preview-token'
+		'http://127.0.0.1:8080/d/preview-token'
 	);
 	// And it carries its filename as alt text, unlike the grid — here the image *is* the content.
 	await expect(dialog.locator('img')).toHaveAttribute('alt', 'campaign-0000.jpg');
@@ -1104,7 +1104,7 @@ test('the lightbox says why there is no preview rather than showing an empty fra
 	// Between an upload finishing and the worker rendering, and for formats that never get an image rendition,
 	// there is no preview. An empty frame reads as a broken image.
 	const recorder = await connect(page);
-	await page.route('**/127.0.0.1:8099/assets/*', async (route) => {
+	await page.route('**/127.0.0.1:8080/assets/*', async (route) => {
 		if (route.request().url().includes('/metadata')) return route.fallback();
 		recorder.urls.push(route.request().url());
 		return route.fulfill({
