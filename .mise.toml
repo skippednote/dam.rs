@@ -27,6 +27,10 @@ pnpm = "10"
 # `mise run check` covers licences and it did not — cargo-deny ran only in the CI job. A local gate that
 # claims more than it checks sends somebody to a CI failure they were promised would not happen.
 "cargo:cargo-deny" = "0.20.2"
+# HTTP load generator for `scripts/load/run.sh` (docs/perf/baseline.md). A prebuilt binary from its GitHub
+# releases rather than `cargo install`, which would compile it with this workspace's toolchain for a tool that
+# never links against it.
+oha = "1.17.0"
 # `pg_dump` and `pg_restore` for backups and restore drills (§17, G11). Client tools only — the server is a
 # container.
 #
