@@ -591,6 +591,66 @@ async fn the_facet_invariants_hold() {
 
     the_builtin_facets_count_what_the_selectors_filter(&pool).await;
     the_builtin_facets_are_access_filtered_too(&pool).await;
+
+    // Last, so the library it counts holds every kind of row the cases above made.
+    a_whole_rail_counted_at_once_is_each_facet_counted_alone(&pool).await;
+}
+
+/// A rail asked for in one call answers exactly what each of its facets answers asked for alone.
+///
+/// The rail is one statement, every facet a branch of it, and the rows come back interleaved however the plan
+/// likes: so this is what would break if a branch's limit leaked into another, a bucket landed under the
+/// wrong facet, the order within a facet were lost, or the taxonomy facet (which counts a wider set than the
+/// rest) were counted over the library's rows because a field was asked for beside it.
+async fn a_whole_rail_counted_at_once_is_each_facet_counted_alone(pool: &PgPool) {
+    let vocabulary: Uuid = sqlx::query_scalar("SELECT id FROM taxonomies WHERE key = 'v10'")
+        .fetch_one(pool)
+        .await
+        .expect("the taxonomy the rollup case made");
+    let rail = [
+        FacetRequest::Builtin(facets::Builtin::Status),
+        // A limit small enough to truncate, beside facets that do not.
+        FacetRequest::Field {
+            key: "brand".to_owned(),
+            limit: 2,
+        },
+        FacetRequest::Taxonomy {
+            taxonomy_id: vocabulary,
+            limit: 50,
+        },
+        FacetRequest::Field {
+            key: "colours".to_owned(),
+            limit: 50,
+        },
+        FacetRequest::Builtin(facets::Builtin::Rating),
+        FacetRequest::Builtin(facets::Builtin::Orientation),
+        FacetRequest::Builtin(facets::Builtin::Attachment),
+    ];
+    for planned in [plan(Query::All, None), plan(Query::All, Some(&[]))] {
+        let together = facets::count(pool, &planned, &defs(), &rail)
+            .await
+            .expect("the rail");
+        let mut alone = Vec::new();
+        for request in &rail {
+            let mut one = facets::count(pool, &planned, &defs(), std::slice::from_ref(request))
+                .await
+                .expect("one facet");
+            alone.push(one.remove(0));
+        }
+        assert_eq!(together, alone);
+    }
+    // And the comparison is not between two empty rails.
+    let counted = facets::count(pool, &plan(Query::All, None), &defs(), &rail)
+        .await
+        .expect("the rail");
+    assert!(
+        counted.iter().all(|facet| !facet.buckets.is_empty()),
+        "every facet in the rail should have buckets in this library: {counted:?}"
+    );
+    assert!(
+        counted[1].truncated,
+        "brand at limit 2 should truncate: {counted:?}"
+    );
 }
 
 // ─── the built-in facets (Q.15) ─────────────────────────────────────────────

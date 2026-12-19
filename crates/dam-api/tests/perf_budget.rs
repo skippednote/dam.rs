@@ -114,18 +114,19 @@ const BUDGETS: &[Budget] = &[
         route: "auth: /me as group member",
         statements: 10,
     },
-    // Audit P6: one statement per facet, in sequence — two fields and four built-ins here, so a tenant with
-    // more facetable fields pays one more per field. Target: one statement for the rail. This is the rail
-    // the grid draws beside an empty query.
+    // Audit P6. Was 23: one statement per facet, in sequence (two fields and four built-ins here), so a
+    // tenant with more facetable fields paid one more per field. The rail is now one statement however many
+    // facets it has; the rest is authorisation, the TenantConn, the plan reads and COMMIT. This is the rail the
+    // grid draws beside an empty query.
     Budget {
         route: "facet rail (browse)",
-        statements: 23,
+        statements: 18,
     },
     // The rail beside a ranked search: one more, the visibility re-check of the index's ids, which are then
-    // bound into every facet statement.
+    // bound into the rail's statement. Was 24.
     Budget {
         route: "facet rail (search)",
-        statements: 24,
+        statements: 19,
     },
 ];
 

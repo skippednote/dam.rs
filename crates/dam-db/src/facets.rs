@@ -128,11 +128,14 @@ pub struct Facet {
     pub truncated: bool,
 }
 
-/// Counts each request over the access-filtered set `planned` describes.
+/// Counts each request over the access-filtered set `planned` describes, in one statement.
 ///
-/// One query per facet. Not one query for all of them: a single query would need a `GROUP BY GROUPING
-/// SETS` over unrelated shapes, and the plan for that is worse than N indexed aggregates — and it makes
-/// per-facet limits inexpressible.
+/// One statement for the whole rail, not one per facet. The access-filtered set is computed once, as a
+/// materialised CTE, and each facet is its own aggregate over it with its own `LIMIT`, joined by `UNION ALL`.
+/// That keeps what made one query per facet attractive — each facet is the plain indexed aggregate it always
+/// was, and per-facet limits stay expressible, which a `GROUP BY GROUPING SETS` over unrelated shapes would not
+/// allow — without paying a round trip and a fresh scan of the visible set per facet. A rail of two fields and
+/// the four built-ins was six statements in sequence, and every facetable field a tenant added was one more.
 pub async fn count(
     pool: &PgPool,
     planned: &Planned,
@@ -181,27 +184,108 @@ pub async fn count_on_within(
     requests: &[FacetRequest],
     restrict: Option<&[Uuid]>,
 ) -> Result<Vec<Facet>, Error> {
-    let mut facets = Vec::with_capacity(requests.len());
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Every request is checked before anything is built, so a refusal is the same refusal, for the same
+    // request, that counting them in order produced.
+    let mut limits: Vec<i64> = Vec::with_capacity(requests.len());
     for request in requests {
-        facets.push(match request {
+        limits.push(match request {
             FacetRequest::Field { key, limit } => {
-                count_field(&mut *conn, planned, defs, key, *limit, restrict).await?
+                check_field(defs, key)?;
+                (*limit).clamp(1, MAX_BUCKETS)
             }
-            FacetRequest::Taxonomy { taxonomy_id, limit } => {
-                count_taxonomy(&mut *conn, planned, *taxonomy_id, *limit, restrict).await?
-            }
-            FacetRequest::Builtin(builtin) => {
-                count_builtin(&mut *conn, planned, *builtin, restrict).await?
-            }
+            FacetRequest::Taxonomy { limit, .. } => (*limit).clamp(1, MAX_BUCKETS),
+            // A bounded, known set of buckets — five statuses, three orientations, five stars, one presence — so
+            // nothing to truncate.
+            FacetRequest::Builtin(_) => MAX_BUCKETS,
         });
     }
-    Ok(facets)
+    let needs_library = requests
+        .iter()
+        .any(|request| !matches!(request, FacetRequest::Taxonomy { .. }));
+    let needs_scoped = requests
+        .iter()
+        .any(|request| matches!(request, FacetRequest::Taxonomy { .. }));
+
+    // The visible set, once. `visible` is the library's rows — counting three versions of one asset as three,
+    // or counting release forms, would make the rail's numbers disagree with the grid beside it — and it is
+    // what the field and built-in facets count. `scoped` is the same filter without that restriction, which is
+    // what the taxonomy facet has always counted over; kept as it was rather than changed in passing.
+    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new("WITH ");
+    if needs_library {
+        builder.push(
+            "visible AS MATERIALIZED (SELECT assets.id, asset_metadata.values, assets.status, \
+                    assets.width, assets.height \
+             FROM assets LEFT JOIN asset_metadata ON asset_metadata.asset_id = assets.id WHERE ",
+        );
+        push_scope(&mut builder, planned, restrict)?;
+        builder.push(crate::versions::LIBRARY_ROWS);
+        builder.push(")");
+    }
+    if needs_scoped {
+        if needs_library {
+            builder.push(", ");
+        }
+        builder.push(
+            "scoped AS MATERIALIZED (SELECT assets.id FROM assets \
+             LEFT JOIN asset_metadata ON asset_metadata.asset_id = assets.id WHERE ",
+        );
+        push_scope(&mut builder, planned, restrict)?;
+        builder.push(")");
+    }
+
+    // Each facet is a branch numbered by its position in `requests`, carrying its buckets' rank within it, so
+    // the rows can be put back in order however the plan interleaves the branches.
+    builder.push(" SELECT facet, value, id, n FROM (");
+    for (facet, (request, limit)) in requests.iter().zip(&limits).enumerate() {
+        if facet > 0 {
+            builder.push(" UNION ALL ");
+        }
+        builder.push("(");
+        match request {
+            FacetRequest::Field { key, .. } => push_field(&mut builder, facet, key, *limit),
+            FacetRequest::Taxonomy { taxonomy_id, .. } => {
+                push_taxonomy(&mut builder, facet, *taxonomy_id, *limit);
+            }
+            FacetRequest::Builtin(builtin) => push_builtin(&mut builder, facet, *builtin),
+        }
+        builder.push(")");
+    }
+    builder.push(") AS counted ORDER BY facet, rank");
+
+    let rows: Vec<(i32, String, Option<Uuid>, i64)> =
+        builder.build_query_as().fetch_all(&mut *conn).await?;
+
+    let mut per_facet: Vec<Vec<(String, i64, Option<Uuid>)>> = vec![Vec::new(); requests.len()];
+    for (facet, value, id, n) in rows {
+        let slot = usize::try_from(facet)
+            .ok()
+            .and_then(|facet| per_facet.get_mut(facet))
+            .ok_or_else(|| Error::Inconsistent(format!("a facet count for branch {facet}")))?;
+        slot.push((value, n, id));
+    }
+
+    Ok(requests
+        .iter()
+        .zip(limits)
+        .zip(per_facet)
+        .map(|((request, limit), rows)| {
+            let key = match request {
+                FacetRequest::Field { key, .. } => key.clone(),
+                FacetRequest::Taxonomy { taxonomy_id, .. } => taxonomy_id.to_string(),
+                FacetRequest::Builtin(builtin) => builtin.key().to_owned(),
+            };
+            finish(key, rows, limit)
+        })
+        .collect())
 }
 
 /// The planned query's `WHERE`, plus the id restriction when there is one.
 ///
-/// One helper rather than three copies, because a facet that forgot the restriction would silently count a
-/// different set from the two beside it — the exact class of disagreement this parameter exists to end.
+/// One helper rather than one copy per CTE, because a facet that forgot the restriction would silently count
+/// a different set from the ones beside it — the exact class of disagreement this parameter exists to end.
 fn push_scope(
     builder: &mut QueryBuilder<Postgres>,
     planned: &Planned,
@@ -216,14 +300,8 @@ fn push_scope(
     Ok(())
 }
 
-async fn count_field(
-    conn: &mut sqlx::PgConnection,
-    planned: &Planned,
-    defs: &[FieldDef],
-    key: &str,
-    limit: i64,
-    restrict: Option<&[Uuid]>,
-) -> Result<Facet, Error> {
+/// Refuses a field that may not be faceted, before any SQL is built.
+fn check_field(defs: &[FieldDef], key: &str) -> Result<(), Error> {
     let Some(def) = defs.iter().find(|d| d.key == key) else {
         return Err(Error::Core(dam_core::Error::NotFound {
             kind: dam_core::ResourceKind::FieldDef,
@@ -243,24 +321,23 @@ async fn count_field(
                 .to_owned(),
         ));
     }
+    Ok(())
+}
 
-    let effective = limit.clamp(1, MAX_BUCKETS);
-
-    // The `+ 1` is how truncation is detected: asking for one more than needed distinguishes "exactly
-    // this many" from "at least this many" without a second count query.
-    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(
-        // `jsonb_array_elements_text` over the array case, unioned with the scalar case — the same
-        // both-shapes handling `query_sql` needs, and for the same reason: without it a multivalued field
-        // facets as zero buckets.
-        "WITH visible AS (SELECT assets.id, asset_metadata.values FROM assets \
-         LEFT JOIN asset_metadata ON asset_metadata.asset_id = assets.id WHERE ",
-    );
-    push_scope(&mut builder, planned, restrict)?;
-    // The library's rows. Counting three versions of one asset as three, or counting release forms, would make
-    // the rail's numbers disagree with the grid beside it.
-    builder.push(crate::versions::LIBRARY_ROWS);
+/// One metadata field's buckets, over `visible`.
+fn push_field(builder: &mut QueryBuilder<Postgres>, facet: usize, key: &str, limit: i64) {
+    builder.push("SELECT ");
+    builder.push(facet);
+    // The `+ 1` is how truncation is detected: asking for one more than needed distinguishes "exactly this
+    // many" from "at least this many" without a second count.
+    //
+    // `jsonb_array_elements_text` over the array case, unioned with the scalar case — the same both-shapes
+    // handling `query_sql` needs, and for the same reason: without it a multivalued field facets as zero
+    // buckets.
     builder.push(
-        "), exploded AS (SELECT DISTINCT visible.id, value FROM visible, LATERAL (\
+        "::int AS facet, value, NULL::uuid AS id, n, row_number() OVER (ORDER BY n DESC, value) AS rank \
+         FROM (SELECT value, count(*) AS n FROM (\
+         SELECT DISTINCT visible.id, value FROM visible, LATERAL (\
          SELECT CASE WHEN jsonb_typeof(visible.values -> ",
     );
     builder.push_bind(key.to_owned());
@@ -276,37 +353,31 @@ async fn count_field(
     builder.push_bind(key.to_owned());
     builder.push(
         "] END AS values_out) AS shaped, \
-         LATERAL unnest(shaped.values_out) AS value WHERE value IS NOT NULL) \
-         SELECT value, count(*) AS n FROM exploded GROUP BY value \
-         ORDER BY n DESC, value LIMIT ",
+         LATERAL unnest(shaped.values_out) AS value WHERE value IS NOT NULL) AS exploded \
+         GROUP BY value ORDER BY n DESC, value LIMIT ",
     );
-    builder.push_bind(effective + 1);
-
-    let rows: Vec<(String, i64)> = builder.build_query_as().fetch_all(&mut *conn).await?;
-    Ok(finish(key.to_owned(), rows, effective, None))
+    builder.push_bind(limit + 1);
+    builder.push(") AS bucketed");
 }
 
-async fn count_taxonomy(
-    conn: &mut sqlx::PgConnection,
-    planned: &Planned,
+/// One taxonomy's confirmed tags, rolled up to every ancestor, over `scoped`.
+fn push_taxonomy(
+    builder: &mut QueryBuilder<Postgres>,
+    facet: usize,
     taxonomy_id: Uuid,
     limit: i64,
-    restrict: Option<&[Uuid]>,
-) -> Result<Facet, Error> {
-    let effective = limit.clamp(1, MAX_BUCKETS);
-
-    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(
-        "WITH visible AS (SELECT assets.id FROM assets \
-         LEFT JOIN asset_metadata ON asset_metadata.asset_id = assets.id WHERE ",
-    );
-    push_scope(&mut builder, planned, restrict)?;
-    // `DISTINCT` on `(ancestor, asset)`: an asset tagged with two leaves under one ancestor must count
-    // once for that ancestor, or a rollup exceeds the number of assets that exist and a user sees
-    // "Outdoor (7)" over a library of five.
+) {
+    builder.push("SELECT ");
+    builder.push(facet);
+    // `DISTINCT` on `(ancestor, asset)`: an asset tagged with two leaves under one ancestor must count once for
+    // that ancestor, or a rollup exceeds the number of assets that exist and a user sees "Outdoor (7)" over a
+    // library of five.
     builder.push(
-        ") SELECT ancestor.id::text, ancestor.label, count(DISTINCT visible.id) AS n \
-         FROM visible \
-         JOIN asset_tags at ON at.asset_id = visible.id AND at.state = 'confirmed' \
+        "::int AS facet, label AS value, id, n, \
+                row_number() OVER (ORDER BY n DESC, label, id) AS rank \
+         FROM (SELECT ancestor.id, ancestor.label, count(DISTINCT scoped.id) AS n \
+         FROM scoped \
+         JOIN asset_tags at ON at.asset_id = scoped.id AND at.state = 'confirmed' \
          JOIN taxonomy_terms tagged ON tagged.id = at.term_id \
          JOIN taxonomy_terms ancestor ON tagged.path <@ ancestor.path \
               AND ancestor.taxonomy_id = tagged.taxonomy_id \
@@ -314,42 +385,17 @@ async fn count_taxonomy(
     );
     builder.push_bind(taxonomy_id);
     builder.push(" GROUP BY ancestor.id, ancestor.label ORDER BY n DESC, ancestor.label LIMIT ");
-    builder.push_bind(effective + 1);
-
-    let rows: Vec<(String, String, i64)> = builder.build_query_as().fetch_all(&mut *conn).await?;
-    let with_ids: Vec<(String, i64)> = rows
-        .iter()
-        .map(|(_, label, n)| (label.clone(), *n))
-        .collect();
-    let ids: Vec<Option<Uuid>> = rows
-        .iter()
-        .map(|(id, _, _)| Uuid::parse_str(id).ok())
-        .collect();
-
-    let mut facet = finish(taxonomy_id.to_string(), with_ids, effective, None);
-    for (bucket, id) in facet.buckets.iter_mut().zip(ids) {
-        bucket.id = id;
-    }
-    Ok(facet)
+    builder.push_bind(limit + 1);
+    builder.push(") AS rolled_up");
 }
 
-/// Counts one of the built-in facets (Q.15).
+/// One of the built-in facets (Q.15), over `visible`.
 ///
-/// One statement each, over the same access-filtered `visible` set as every other facet, and with the same
-/// `LIBRARY_ROWS` restriction — a rail whose numbers count three versions of one photograph disagrees with the
-/// grid beside it.
-///
-/// No limit argument. Each of these has a bounded, known set of buckets — five statuses, three orientations,
-/// five stars, one presence — so there is nothing to truncate and no `+ 1` trick to detect it with.
-async fn count_builtin(
-    conn: &mut sqlx::PgConnection,
-    planned: &Planned,
-    builtin: Builtin,
-    restrict: Option<&[Uuid]>,
-) -> Result<Facet, Error> {
-    // The bucket expression, and it must agree with `query_sql`'s clause for the same thing: the rail counts
-    // with this and then filters with that, so a difference between them is a bucket whose count does not
-    // match the result list it produces.
+/// `visible` is aliased `assets` here so the bucket expressions read exactly as `query_sql`'s clause for the
+/// same thing: the rail counts with this and then filters with that, so a difference between them is a bucket
+/// whose count does not match the result list it produces. A table reference *inside* a bucket expression
+/// (`FROM assets att`) still names the table, because `assets` is an alias here and not a CTE name.
+fn push_builtin(builder: &mut QueryBuilder<Postgres>, facet: usize, builtin: Builtin) {
     let bucket = match builtin {
         Builtin::Status => "assets.status",
         Builtin::Orientation => {
@@ -370,39 +416,32 @@ async fn count_builtin(
                   THEN 'attachment' ELSE NULL END"
         }
     };
-
-    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new("SELECT ");
-    builder.push(bucket);
-    builder.push(
-        "::text AS value, count(*) AS n FROM assets \
-                  LEFT JOIN asset_metadata ON asset_metadata.asset_id = assets.id WHERE ",
-    );
-    push_scope(&mut builder, planned, restrict)?;
-    builder.push(crate::versions::LIBRARY_ROWS);
-    builder.push(" AND ");
-    builder.push(bucket);
-    builder.push(" IS NOT NULL GROUP BY 1 ");
+    builder.push("SELECT ");
+    builder.push(facet);
+    builder.push("::int AS facet, value, NULL::uuid AS id, n, row_number() OVER (");
     builder.push(match builtin {
         // Highest first, because a rail of stars reads top-down. The others are ordered by how many, like
         // every other facet in this module.
         Builtin::Rating => "ORDER BY value DESC",
         _ => "ORDER BY n DESC, value",
     });
-
-    let rows: Vec<(String, i64)> = builder.build_query_as().fetch_all(&mut *conn).await?;
-    Ok(finish(builtin.key().to_owned(), rows, MAX_BUCKETS, None))
+    builder.push(") AS rank FROM (SELECT ");
+    builder.push(bucket);
+    builder.push("::text AS value, count(*) AS n FROM visible AS assets WHERE ");
+    builder.push(bucket);
+    builder.push(" IS NOT NULL GROUP BY 1) AS counted_builtin");
 }
 
 /// Trims to the limit and reports whether anything was dropped.
-fn finish(key: String, rows: Vec<(String, i64)>, limit: i64, id: Option<Uuid>) -> Facet {
+fn finish(key: String, rows: Vec<(String, i64, Option<Uuid>)>, limit: i64) -> Facet {
     let truncated = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
     let buckets = rows
         .into_iter()
         .take(usize::try_from(limit).unwrap_or(usize::MAX))
         // A zero count cannot arise — the buckets come from the filtered set — but filtering here makes
         // that explicit rather than a property a reader has to derive from the SQL.
-        .filter(|(_, count)| *count > 0)
-        .map(|(value, count)| Bucket { value, id, count })
+        .filter(|(_, count, _)| *count > 0)
+        .map(|(value, count, id)| Bucket { value, id, count })
         .collect();
     Facet {
         key,
