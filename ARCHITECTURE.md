@@ -999,9 +999,9 @@ is **measured per tenant**, not estimated, so the published RTO is defensible.
 
 **As built.** `damctl backup` and `damctl restore-drill` (crate `dam-backup`) do the per-tenant half: a
 `pg_dump --format=custom` of one schema uploaded outside every tenant prefix, and a replay into a scratch
-schema that counts what arrived before writing `last_verified_restore_at`. The live schema is renamed aside
-and back rather than restored over, because a drill that can damage what it verifies is one nobody runs on
-production. `damctl dr-report` exits non-zero while any tenant is unverified.
+database that counts what arrived before writing `last_verified_restore_at`, then drops it. The live schema is
+never renamed or restored over, so a drill is safe on a tenant serving traffic: a drill that can damage what it
+verifies is one nobody runs on production. The drill's role needs `CREATEDB`. `damctl dr-report` exits non-zero while any tenant is unverified.
 
 WAL archiving, PITR, S3 versioning and cross-region replication are **not** built and are not going to be:
 they are infrastructure, and the five-minute RPO in the table above comes from them rather than from anything
