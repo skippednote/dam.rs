@@ -97,9 +97,9 @@
 						{checked}
 						onchange={() => onquery(toggleTerm(query, term))}
 					/>
-					<span class="flex-1 truncate" title={bucket.value}
-						>{bucketText(facet.key, bucket.value)}</span
-					>
+					<span class="flex-1 truncate" title={bucket.value}>
+						{bucketText(facet.key, bucket.value)}
+					</span>
 					<!--
 						`tabular-nums` so the counts line up as a column; without it the digits jitter and the
 						rail reads as ragged even though every row is aligned.

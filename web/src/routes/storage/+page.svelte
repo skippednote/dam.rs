@@ -190,9 +190,9 @@
 					{/if}
 					{#if policy.last_run_at}
 						<span class="text-xs text-muted">
-							last run <time datetime={policy.last_run_at}
-								>{new Date(policy.last_run_at).toLocaleString()}</time
-							>, moved {policy.last_run_moved ?? 0}
+							last run <time datetime={policy.last_run_at}>
+								{new Date(policy.last_run_at).toLocaleString()}
+							</time>, moved {policy.last_run_moved ?? 0}
 						</span>
 					{:else}
 						<span class="text-xs text-muted">never run</span>

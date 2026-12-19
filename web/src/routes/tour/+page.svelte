@@ -278,8 +278,10 @@
 				<a
 					href={`#${item[0]}`}
 					aria-current={activeSection === item[0] ? 'location' : undefined}
-					onclick={() => (mobileMenuOpen = false)}>{item[1]}</a
+					onclick={() => (mobileMenuOpen = false)}
 				>
+					{item[1]}
+				</a>
 			{/each}
 		</nav>
 
@@ -382,14 +384,18 @@
 								type="button"
 								class:active={purpose === 'preview'}
 								aria-pressed={purpose === 'preview'}
-								onclick={() => (purpose = 'preview')}>Internal preview</button
+								onclick={() => (purpose = 'preview')}
 							>
+								Internal preview
+							</button>
 							<button
 								type="button"
 								class:active={purpose === 'distribution'}
 								aria-pressed={purpose === 'distribution'}
-								onclick={() => (purpose = 'distribution')}>Distribution</button
+								onclick={() => (purpose = 'distribution')}
 							>
+								Distribution
+							</button>
 						</div>
 					</div>
 
@@ -401,22 +407,25 @@
 								class:active={rights === 'cleared'}
 								aria-pressed={rights === 'cleared'}
 								onclick={() => (rights = 'cleared')}
-								><span class="dot cleared"></span>Cleared</button
 							>
+								<span class="dot cleared"></span>Cleared
+							</button>
 							<button
 								type="button"
 								class:active={rights === 'unknown'}
 								aria-pressed={rights === 'unknown'}
 								onclick={() => (rights = 'unknown')}
-								><span class="dot unknown"></span>Unknown</button
 							>
+								<span class="dot unknown"></span>Unknown
+							</button>
 							<button
 								type="button"
 								class:active={rights === 'expired'}
 								aria-pressed={rights === 'expired'}
 								onclick={() => (rights = 'expired')}
-								><span class="dot expired"></span>Expired</button
 							>
+								<span class="dot expired"></span>Expired
+							</button>
 						</div>
 					</div>
 
@@ -626,8 +635,10 @@
 							role="tab"
 							aria-selected={docTab === tab.id}
 							class:active={docTab === tab.id}
-							onclick={() => (docTab = tab.id)}>{tab.label}</button
+							onclick={() => (docTab = tab.id)}
 						>
+							{tab.label}
+						</button>
 					{/each}
 				</div>
 
@@ -653,9 +664,9 @@
 							{#each currentDoc.links as link (link.href)}
 								<!-- The values are fixed external GitHub URLs from `docTabs`, not app routes. -->
 								<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
-								<a href={link.href} target="_blank"
-									>{link.label}<ArrowUpRight size={14} aria-hidden="true" /></a
-								>
+								<a href={link.href} target="_blank">
+									{link.label}<ArrowUpRight size={14} aria-hidden="true" />
+								</a>
 							{/each}
 						</div>
 					</div>
@@ -706,23 +717,23 @@
 				>
 					View the source <GithubLogo size={17} aria-hidden="true" />
 				</a>
-				<a class="button button-quiet" href={resolve('/tour/docs')}
-					>Get started <ArrowRight size={17} aria-hidden="true" /></a
-				>
+				<a class="button button-quiet" href={resolve('/tour/docs')}>
+					Get started <ArrowRight size={17} aria-hidden="true" />
+				</a>
 			</div>
 		</section>
 	</div>
 
 	<footer>
-		<a class="brand footer-brand" href="#overview"
-			><img src={brandMark} alt="" /><span>dam<span>.</span>rs</span></a
-		>
+		<a class="brand footer-brand" href="#overview">
+			<img src={brandMark} alt="" /><span>dam<span>.</span>rs</span>
+		</a>
 		<p>Rights-aware digital asset management. Apache-2.0.</p>
 		<div>
 			<span><WarningCircle size={14} aria-hidden="true" /> Active development</span>
-			<a href="https://github.com/skippednote/dam.rs/blob/main/SECURITY.md" target="_blank"
-				>Security</a
-			>
+			<a href="https://github.com/skippednote/dam.rs/blob/main/SECURITY.md" target="_blank">
+				Security
+			</a>
 		</div>
 	</footer>
 </div>

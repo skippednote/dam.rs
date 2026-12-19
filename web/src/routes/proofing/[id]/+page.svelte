@@ -179,8 +179,10 @@
 					A further pass over
 					<a
 						href={resolve('/proofing/[id]', { id: round.supersedes })}
-						class="underline decoration-line hover:decoration-fg">the previous round</a
-					>.
+						class="underline decoration-line hover:decoration-fg"
+					>
+						the previous round
+					</a>.
 				</p>
 			{/if}
 		</header>
@@ -217,8 +219,9 @@
 									     broken image icon, which reads as a failure of this page. -->
 									<span
 										class="flex h-32 w-full items-center justify-center rounded text-center text-xs text-muted"
-										>no preview yet</span
 									>
+										no preview yet
+									</span>
 								{/if}
 							</a>
 							<p class="truncate text-xs text-muted" title={asset.filename}>{asset.filename}</p>

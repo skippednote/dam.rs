@@ -129,9 +129,9 @@
 
 	{#if !session.connected}
 		<p class="text-sm text-muted">
-			Not connected. Add an API key on <a class="underline" href={resolve('/settings')}
-				>Connection</a
-			>.
+			Not connected. Add an API key on <a class="underline" href={resolve('/settings')}>
+				Connection
+			</a>.
 		</p>
 	{:else if loading}
 		<p class="text-sm text-muted">Loading…</p>

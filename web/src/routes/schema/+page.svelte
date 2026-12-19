@@ -333,15 +333,19 @@
 										class="rounded border border-line px-1.5 disabled:opacity-40"
 										aria-label={`Move ${field.label} up`}
 										disabled={busy || index === 0}
-										onclick={() => move(index, -1)}>↑</button
+										onclick={() => move(index, -1)}
 									>
+										↑
+									</button>
 									<button
 										type="button"
 										class="rounded border border-line px-1.5 disabled:opacity-40"
 										aria-label={`Move ${field.label} down`}
 										disabled={busy || index === fields.length - 1}
-										onclick={() => move(index, 1)}>↓</button
+										onclick={() => move(index, 1)}
 									>
+										↓
+									</button>
 								</td>
 								<td class="px-3 py-2 text-right whitespace-nowrap">
 									<button

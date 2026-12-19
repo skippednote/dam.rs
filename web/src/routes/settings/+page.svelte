@@ -68,15 +68,16 @@
 		<h1 class="text-2xl font-semibold tracking-tight">Connection</h1>
 		<p class="mt-1 text-sm text-muted">
 			Issue a key with
-			<code class="rounded bg-surface px-1 font-mono text-xs"
-				>damctl issue-key --tenant &lt;slug&gt; --email you@example.com --admin</code
-			>. It is printed once and only its hash is stored, so it cannot be recovered afterwards.
+			<code class="rounded bg-surface px-1 font-mono text-xs">
+				damctl issue-key --tenant &lt;slug&gt; --email you@example.com --admin
+			</code>. It is printed once and only its hash is stored, so it cannot be recovered afterwards.
 		</p>
 	</div>
 
 	<nav aria-label="Settings" class="flex gap-3 text-sm">
-		<span aria-current="page" class="rounded-md bg-surface px-2.5 py-1 font-medium">Connection</span
-		>
+		<span aria-current="page" class="rounded-md bg-surface px-2.5 py-1 font-medium">
+			Connection
+		</span>
 		<a class="rounded-md px-2.5 py-1 text-muted hover:text-fg" href={resolve('/settings/ai')}>
 			AI models
 		</a>

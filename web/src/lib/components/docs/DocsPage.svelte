@@ -359,8 +359,10 @@
 				{#each doc.sections as section (section.id)}
 					<a
 						href={`#${section.id}`}
-						aria-current={activeSection === section.id ? 'location' : undefined}>{section.title}</a
+						aria-current={activeSection === section.id ? 'location' : undefined}
 					>
+						{section.title}
+					</a>
 				{/each}
 			</nav>
 			<!-- The source is a fixed repository URL from the local docs catalogue. -->

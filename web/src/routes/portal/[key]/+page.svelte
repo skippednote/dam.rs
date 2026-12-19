@@ -154,9 +154,9 @@
 			<div class="flex flex-wrap items-center gap-3 text-xs text-muted">
 				<span>{view.total} asset{view.total === 1 ? '' : 's'}</span>
 				{#if view.downloads_remaining !== null && view.downloads_remaining !== undefined}
-					<span
-						>{view.downloads_remaining} download{view.downloads_remaining === 1 ? '' : 's'} left</span
-					>
+					<span>
+						{view.downloads_remaining} download{view.downloads_remaining === 1 ? '' : 's'} left
+					</span>
 				{/if}
 				{#if view.expires_at}
 					<span>available until {new Date(view.expires_at).toLocaleDateString()}</span>

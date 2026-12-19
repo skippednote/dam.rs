@@ -215,20 +215,20 @@
 			{/if}
 			<span class="brand-copy min-w-0">
 				{#if branding.name}
-					<span class="block truncate text-lg font-semibold tracking-[-0.035em] text-fg"
-						>{branding.name}</span
-					>
+					<span class="block truncate text-lg font-semibold tracking-[-0.035em] text-fg">
+						{branding.name}
+					</span>
 					<!--
 						The tagline is ours, so it does not appear over somebody else's name. A customer's
 						library saying "Find it. Trust it. Use it." is the vendor talking in their building.
 					-->
 				{:else if !session.connected}
-					<span class="block text-lg font-semibold tracking-[-0.035em] text-fg"
-						>dam<span class="text-accent">.</span>rs</span
-					>
-					<span class="block truncate text-[10px] tracking-wide text-muted"
-						>Find it. Trust it. Use it.</span
-					>
+					<span class="block text-lg font-semibold tracking-[-0.035em] text-fg">
+						dam<span class="text-accent">.</span>rs
+					</span>
+					<span class="block truncate text-[10px] tracking-wide text-muted">
+						Find it. Trust it. Use it.
+					</span>
 				{:else}
 					<span class="sr-only">Home</span>
 				{/if}
@@ -292,14 +292,16 @@
 				></span>
 				{#if session.connected}
 					<!-- The prefix only. It is what an audit log shows, so displaying it discloses nothing new. -->
-					<span class="rail-label truncate font-mono text-muted" title={session.visible}
-						>{session.visible}</span
-					>
+					<span class="rail-label truncate font-mono text-muted" title={session.visible}>
+						{session.visible}
+					</span>
 				{:else}
 					<a
 						class="rail-label truncate text-state-rights-denied-fg underline"
-						href={resolve('/settings')}>Not connected</a
+						href={resolve('/settings')}
 					>
+						Not connected
+					</a>
 				{/if}
 			</div>
 
