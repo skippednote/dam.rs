@@ -2685,3 +2685,38 @@ restore a noncurrent version; it never could, and nothing asks it to. Reversible
 versions stop expiring; only versions already past 30 days are unrecoverable, which is why the window is wide
 rather than tight. The versioned column remains the path to full version management if a requirement ever needs
 it.
+
+## 2026-12-19 — the job claim: `SKIP LOCKED`, index-served, and fair across claims
+
+**`SKIP LOCKED` is back, and fairness was not the price.** The 2026-08-17 entry ruled it out because Postgres
+rejects `FOR UPDATE` in a query level that has a window function. It does not reject it in a *different* level:
+the ranking now runs over a small candidate set in a CTE, and the lock is taken on `jobs` in the query that
+consumes it, in turn order, skipping what another claim holds. Without it a second worker's `UPDATE` waited on
+the first one's row locks and then found the rows gone; `a_claim_in_flight_does_not_block_another` timed out
+on the old claim. Reversible: yes.
+
+**The claim reads per busy tenant, never per queued job.** Ranking every eligible row cost 7.7 / 88 / 434 ms at
+10k / 100k / 500k queued (criterion, 50 tenants, batch 4): linear in the backlog, on every claim. Now each tenant
+offers its head from `jobs_ready_idx (tenant_id, priority, run_after, id) WHERE state = 'queued'` — one probe — and
+a few more rows only when few tenants are busy (the candidates total `limit × 4`, so three overlapping claims
+can each take a full batch past one another's locks). The background reserve reads
+`jobs_background_idx (run_after, id) WHERE state = 'queued' AND priority >= 50`. The cost is bounded by the
+tenant count — 1,000 busy tenants is 1,000 index probes, a few milliseconds — which is the right thing to be
+bounded by. A global skip-scan that avoided even that would have to walk past one tenant's backlog to find the
+next tenant, which is the cost this removes. Reversible: yes.
+
+**Round-robin inside a batch was not fairness across batches.** The worker claims into free slots, mostly one
+at a time, and at `limit = 1` the old ranking gave every claim's single slot to the oldest head in the fleet:
+a 5,000-job import took 5,000 consecutive claims before a quiet tenant's one job ran. A tenant's turn now also
+counts its jobs already running, so the next free slot goes to the tenant using the fewest workers — a fair share
+of the fleet rather than of one batch. Considered and not taken: a per-tenant "last served" table, which is a
+write per claim and a second source of truth; ordering heads by tenant age or id, which is a fixed priority
+order in disguise. Running jobs are bounded by the fleet's slots and `jobs_lease_idx` finds them, so the
+in-flight count costs almost nothing. Reversible: yes.
+
+**Plan robustness was part of the change, not an afterthought.** sqlx prepares the claim, and after five runs
+Postgres may switch to a generic plan that cannot see `LIMIT $n` and guesses a tenth of the table. Two joins to
+`jobs` flipped to hash joins over the whole table under that guess; both now go through an array of ids
+(`unnest ... WITH ORDINALITY`, `id = ANY(ARRAY(...))`), which the planner can only do by primary key. The
+background band is a literal in the SQL because a parameter cannot prove the partial index's predicate.
+`the_claim_reads_the_indexes_not_the_backlog` checks the executed plan and the forced generic plan.

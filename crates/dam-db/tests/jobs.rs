@@ -694,3 +694,193 @@ async fn a_permanent_failure_dead_letters_in_one_step() {
     assert_eq!(attempts, max_attempts, "no attempts left to spend");
     assert_eq!(last_error.as_deref(), Some("not an image"));
 }
+
+/// Queues `n` jobs for `tenant` in one statement, older than anything enqueued after, spread over the priority
+/// bands the pipeline uses. One `INSERT` rather than `n` enqueues, because the backlogs these tests need are the
+/// size at which a claim that reads the backlog shows it.
+async fn backlog(pool: &PgPool, tenant: Uuid, n: i64) {
+    sqlx::query(
+        "INSERT INTO dam_global.jobs (id, tenant_id, kind, priority, run_after) \
+         SELECT gen_random_uuid(), $1, 'derive', (ARRAY[10, 40, 50, 100])[(1 + i % 4)::int]::smallint, \
+                now() - interval '1 hour' - make_interval(secs => i) \
+         FROM generate_series(1, $2) AS i",
+    )
+    .bind(tenant)
+    .bind(n)
+    .execute(pool)
+    .await
+    .expect("backlog");
+    sqlx::query("ANALYZE dam_global.jobs")
+        .execute(pool)
+        .await
+        .expect("analyze");
+}
+
+#[tokio::test]
+async fn a_claim_in_flight_does_not_block_another() {
+    // Two workers claiming at the same instant. Without `SKIP LOCKED` the second one's `UPDATE` reached the
+    // first one's rows, waited on their row locks until that claim committed, then found them taken: workers
+    // queued behind each other, and the more of them there were the longer each claim took.
+    let (_pg, pool, t) = queue_db(&["acme"]).await;
+    for i in 0..12 {
+        jobs::enqueue(&pool, spec(t[0], "work").dedupe_key(format!("k{i}")))
+            .await
+            .expect("enqueue");
+    }
+
+    // The first claim, held open: it has locked the four jobs any claim would take first.
+    let mut first = pool.begin().await.expect("begin");
+    let held: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM dam_global.jobs WHERE state = 'queued' \
+         ORDER BY priority, run_after, id LIMIT 4 FOR UPDATE",
+    )
+    .fetch_all(&mut *first)
+    .await
+    .expect("lock the first claim's rows");
+
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        jobs::claim(
+            &pool,
+            "worker-2",
+            ClaimOptions {
+                limit: 4,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("the second claim waited on the first one's row locks instead of skipping them")
+    .expect("claim");
+
+    assert_eq!(
+        second.len(),
+        4,
+        "the second claim takes a full batch from what the first has not locked"
+    );
+    assert!(
+        second.iter().all(|job| !held.contains(&job.id)),
+        "the second claim took a job the first one holds"
+    );
+    first.rollback().await.expect("rollback");
+}
+
+#[tokio::test]
+async fn a_quiet_tenant_gets_the_next_free_slot_however_deep_the_backlog() {
+    // The worker claims into whichever slots are free, so in steady state it asks for one job at a time. A
+    // claim that was round-robin only inside its own batch gave every one of those single-job claims to the
+    // oldest head in the fleet — the flooding tenant's, all 5,000 times, while the quiet tenant's one job
+    // waited for the whole import.
+    let (_pg, pool, t) = queue_db(&["flood", "quiet"]).await;
+    backlog(&pool, t[0], 5_000).await;
+    let quiet = jobs::enqueue(&pool, spec(t[1], "derive").priority(40))
+        .await
+        .expect("enqueue quiet");
+
+    let one = ClaimOptions {
+        limit: 1,
+        ..Default::default()
+    };
+    let first = jobs::claim(&pool, "w", one).await.expect("claim");
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        first[0].tenant_id, t[0],
+        "the flood's head is older and outranks it, so the flood goes first"
+    );
+
+    let second = jobs::claim(&pool, "w", one).await.expect("claim");
+    assert_eq!(
+        second.iter().map(|job| job.id).collect::<Vec<_>>(),
+        vec![quiet],
+        "with a flood job already running, the next free slot goes to the tenant running nothing"
+    );
+}
+
+/// Every node in an `EXPLAIN (FORMAT JSON)` plan, depth first.
+fn plan_nodes(plan: &serde_json::Value) -> Vec<&serde_json::Value> {
+    let mut out = vec![plan];
+    if let Some(children) = plan["Plans"].as_array() {
+        for child in children {
+            out.extend(plan_nodes(child));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_claim_reads_the_indexes_not_the_backlog() {
+    // The claim used to rank every eligible row with a window function before taking four: a sequential scan
+    // of the queue on every claim, 434 ms at 500k queued in the criterion bench. What it reads now is a probe
+    // per busy tenant and a few rows each, so against 30,000 queued jobs no node may touch more than a few
+    // dozen rows, and none may scan the table.
+    let (_pg, pool, t) = queue_db(&["aa", "bb", "cc"]).await;
+    for tenant in &t {
+        backlog(&pool, *tenant, 10_000).await;
+    }
+    let mut problems = Vec::new();
+
+    // As executed, with the parameters the worker passes.
+    let mut tx = pool.begin().await.expect("begin");
+    let explained: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+        jobs::CLAIM_SQL
+    )))
+    .bind("w")
+    .bind(120.0_f64)
+    .bind(None::<i64>)
+    .bind(4_i64)
+    .bind(1_i64)
+    .bind(4_i64)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("explain analyze");
+    for node in plan_nodes(&explained[0]["Plan"]) {
+        let rows = node["Actual Rows"].as_f64().unwrap_or(0.0)
+            * node["Actual Loops"].as_f64().unwrap_or(1.0);
+        if node["Relation Name"] == "jobs" && node["Node Type"] == "Seq Scan" {
+            problems.push("executed: a sequential scan of jobs".to_owned());
+        }
+        if rows > 100.0 {
+            problems.push(format!(
+                "executed: {} produced {rows} rows against a batch of 4",
+                node["Node Type"]
+            ));
+        }
+    }
+    tx.rollback().await.expect("rollback");
+
+    // And as a generic plan, which a prepared statement switches to after five runs and which knows none of
+    // the parameters — a `LIMIT $n` it cannot see is a guess of a tenth of the table.
+    let mut conn = pool.acquire().await.expect("acquire");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PREPARE claim_probe (text, float8, bigint, bigint, bigint, bigint) AS {}",
+        jobs::CLAIM_SQL
+    )))
+    .execute(&mut *conn)
+    .await
+    .expect("prepare");
+    sqlx::raw_sql("SET plan_cache_mode = force_generic_plan")
+        .execute(&mut *conn)
+        .await
+        .expect("force a generic plan");
+    let generic: serde_json::Value =
+        sqlx::query_scalar("EXPLAIN (FORMAT JSON) EXECUTE claim_probe ('w', 120, NULL, 4, 1, 4)")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("explain generic");
+    for node in plan_nodes(&generic[0]["Plan"]) {
+        if node["Relation Name"] == "jobs" && node["Node Type"] == "Seq Scan" {
+            problems.push("generic: a sequential scan of jobs".to_owned());
+        }
+    }
+    sqlx::raw_sql("DEALLOCATE claim_probe; RESET plan_cache_mode")
+        .execute(&mut *conn)
+        .await
+        .expect("reset");
+
+    assert!(
+        problems.is_empty(),
+        "the claim reads the backlog:\n{}",
+        problems.join("\n")
+    );
+}
