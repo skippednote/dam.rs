@@ -41,8 +41,13 @@ pub struct Analysed {
 
 /// Hashes and colours one asset, then queues near-duplicates.
 ///
-/// Skips rather than fails when there is no proxy yet or the proxy is not an image. A library is full of files
-/// nothing can look at, and that is not a broken asset — the same reasoning `enrich` uses.
+/// Skips rather than fails when derivation has concluded there will never be a proxy, or the proxy is not an
+/// image. A library is full of files nothing can look at, and that is not a broken asset — the same reasoning
+/// `enrich` uses.
+///
+/// No proxy *without* that verdict is still transient: derivation has not finished, and this job was queued
+/// ahead of it. The two used to be the same answer, which is how every audio file in a library dead-lettered a
+/// similarity job — the doc comment here said "skips", and the code retried five times.
 pub async fn analyse(
     global: &sqlx::PgPool,
     store: &dyn BlobStore,
@@ -51,9 +56,19 @@ pub async fn analyse(
 ) -> Result<Option<Analysed>> {
     let mut conn = TenantConn::begin(global, slug).await?;
     let proxy = dam_db::derivatives::current_proxy(conn.executor(), asset_id).await?;
+    // Asked only when there is no proxy, and in the same transaction, so the two answers describe one moment.
+    let no_preview = match proxy {
+        Some(_) => None,
+        None => dam_db::assets::no_preview_reason(conn.executor(), asset_id).await?,
+    };
     conn.commit().await?;
 
     let Some(proxy) = proxy else {
+        if no_preview.is_some() {
+            // Final: derivation looked at this file and nothing can draw it, so there is nothing to hash and
+            // there never will be. A retry would ask the same question of the same row.
+            return Ok(None);
+        }
         // Transient: a proxy appears when the derive job finishes, and this job is normally queued behind it.
         return Err(Error::Transient(format!(
             "asset {asset_id} has no proxy to hash yet"

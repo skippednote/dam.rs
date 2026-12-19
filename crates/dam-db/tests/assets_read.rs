@@ -848,3 +848,64 @@ async fn a_placement_that_is_not_present_does_not_decide_the_tier() {
         "the missing Standard copy must not make this look downloadable"
     );
 }
+
+/// Derivation's "nothing can draw this" verdict is set, read back, and cleared by the run that renders.
+///
+/// Derive writes the verdict on every run, `None` once a thumbnail exists, so a deployment that gains a
+/// renderer stops calling an asset unpreviewable the moment it re-derives it. Written only on change, so a
+/// re-derive that reaches the same answer does not move `updated_at` and look like an edit to a sync.
+#[tokio::test]
+async fn a_no_preview_verdict_is_recorded_and_cleared_by_a_render() {
+    let (_pg, pool) = db().await;
+    let id = asset(
+        &pool,
+        &Spec {
+            filename: "take-1.wav",
+            bytes: 10,
+            minutes_ago: 5,
+            group: None,
+        },
+    )
+    .await;
+    let updated_at = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+            "SELECT updated_at FROM assets WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("updated_at")
+    };
+
+    assert_eq!(assets::no_preview_reason(&pool, id).await.unwrap(), None);
+
+    let reason = "no renderer can read this: not a known file format";
+    assets::record_no_preview(&pool, id, Some(reason))
+        .await
+        .unwrap();
+    assert_eq!(
+        assets::no_preview_reason(&pool, id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(reason)
+    );
+
+    let before = updated_at(pool.clone()).await;
+    assets::record_no_preview(&pool, id, Some(reason))
+        .await
+        .unwrap();
+    assert_eq!(
+        updated_at(pool.clone()).await,
+        before,
+        "the same verdict again is not an edit"
+    );
+
+    // A later derive rendered a thumbnail.
+    assets::record_no_preview(&pool, id, None).await.unwrap();
+    assert_eq!(
+        assets::no_preview_reason(&pool, id).await.unwrap(),
+        None,
+        "a render clears the verdict"
+    );
+}

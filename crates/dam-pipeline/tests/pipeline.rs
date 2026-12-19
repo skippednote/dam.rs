@@ -1961,3 +1961,237 @@ async fn the_whole_chain_runs_through_the_worker() {
     assert_eq!(state, "queued", "an unknown kind was dead-lettered");
     assert!(attempts < 5, "the remaining attempts were collapsed");
 }
+
+// ─── files nothing can draw ─────────────────────────────────────────────────
+
+/// A mono 8 kHz PCM WAV of a quarter-second of silence. Built rather than checked in: a RIFF header is
+/// forty-four bytes, and a fixture file would be a binary nobody can review.
+fn wav() -> Vec<u8> {
+    let samples = 2_000u32;
+    let data_len = samples * 2;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk length
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&8_000u32.to_le_bytes()); // sample rate
+    out.extend_from_slice(&16_000u32.to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.resize(44 + data_len as usize, 0);
+    out
+}
+
+/// A DOCX as far as anything in the pipeline can tell: a stored ZIP entry under `word/`, which is the
+/// signature the sniffer reads. No document renderer exists here, so its contents never matter — what this
+/// exercises is a file that finalises as a perfectly good Office document and that nothing can draw.
+fn docx() -> Vec<u8> {
+    let name = b"word/document.xml";
+    let body = br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PK\x03\x04");
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&0u16.to_le_bytes()); // stored
+    out.extend_from_slice(&0u32.to_le_bytes()); // time and date
+    out.extend_from_slice(&0u32.to_le_bytes()); // crc, unchecked by anything here
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+    out.extend_from_slice(name);
+    out.extend_from_slice(body);
+    out
+}
+
+/// Claims and runs every due job, returning what ran. The queue hands over a batch, and the order inside it is
+/// not part of any contract this suite asserts.
+async fn drain(f: &Fixture, context: &dam_pipeline::worker::Context) -> Vec<String> {
+    let claimed = dam_db::jobs::claim(
+        &f.global,
+        "test-worker",
+        dam_db::jobs::ClaimOptions::default(),
+    )
+    .await
+    .expect("claim");
+    for job in &claimed {
+        dam_pipeline::worker::handle(context, job)
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", job.kind));
+        dam_db::jobs::complete(&f.global, job.id)
+            .await
+            .expect("complete");
+    }
+    claimed.into_iter().map(|job| job.kind).collect()
+}
+
+#[tokio::test]
+async fn a_file_nothing_can_draw_ends_with_no_preview_and_queues_nothing_that_needs_one() {
+    // An MP3, a WAV, a DOCX: derive looks at each, correctly decides nothing can draw it, and reports that. The
+    // bug was everything after. The verdict was only logged, so the asset looked exactly like an upload the
+    // worker had not reached — "Preview processing" forever — and the similarity and enrichment passes were
+    // queued regardless, each waiting for a proxy that was never coming: five attempts, a dead letter, and the
+    // whole cycle again on every re-derive.
+    //
+    // Driven through the worker with enrichment switched on and a model configured, so the only thing that can
+    // keep an enrich job out of the queue is the verdict itself.
+    let f = fixture().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keyring = dam_core::sealed::SealingKeyring::single(
+        "k1",
+        &dam_core::Secret::new("a test sealing passphrase".to_owned()),
+    );
+    let transport = Arc::new(dam_ai::testing::Recorded::always(
+        200,
+        dam_ai::testing::anthropic_answer("{}", "claude-opus-5-20260601", (1, 1, 0, 0)),
+    ));
+    let ai = || dam_pipeline::enrich::AiContext {
+        keyring: keyring.clone(),
+        prices: dam_ai::pricing::Prices::default(),
+        transport: Arc::clone(&transport) as Arc<dyn dam_ai::model::Transport>,
+    };
+    let context = dam_pipeline::worker::Context {
+        sealing: None,
+        ai: Some(ai()),
+        scanner: None,
+        signing_identity: None,
+        global: f.global.clone(),
+        store: Arc::clone(&f.store),
+        indexes: Arc::new(dam_search::IndexPool::new(dam_search::PoolConfig::new(
+            dir.path(),
+        ))),
+        worker: "test-worker".to_owned(),
+        http: reqwest::Client::new(),
+    };
+
+    {
+        let mut conn = f.tenant.acquire().await.expect("connection");
+        dam_db::enrichment::save_settings(
+            &mut conn,
+            &dam_db::enrichment::Settings {
+                is_enabled: true,
+                ..dam_db::enrichment::Settings::default()
+            },
+        )
+        .await
+        .expect("settings");
+        // A credential, so that a stray enrich job reaches the proxy check rather than stopping at "no model
+        // credential" — which would pass the assertion below for the wrong reason.
+        let id = Uuid::now_v7();
+        let aad = dam_db::ai_credentials::associated_data("acme", "anthropic", id);
+        let sealed = keyring
+            .seal(
+                &dam_core::Secret::new("sk-test-not-a-credential".to_owned()),
+                &aad,
+            )
+            .expect("seal");
+        dam_db::ai_credentials::add(
+            &mut conn,
+            &dam_db::ai_credentials::NewCredential {
+                id,
+                provider: dam_db::ai_credentials::Provider::Anthropic,
+                label: "Test key".to_owned(),
+                base_url: None,
+                sealed_key: sealed,
+                sealing_key_id: "k1".to_owned(),
+                hint: "…cred".to_owned(),
+                default_model: "claude-opus-5".to_owned(),
+                make_default: true,
+            },
+        )
+        .await
+        .expect("credential");
+    }
+
+    for (upload_id, filename, declared, bytes, class) in [
+        ("nopreview-wav", "take-1.wav", "audio/wav", wav(), "audio/"),
+        (
+            "nopreview-docx",
+            "brief.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            docx(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml",
+        ),
+    ] {
+        stage_as(&f, upload_id, filename, declared, &bytes).await;
+        dam_pipeline::worker::enqueue_finalise(&f.global, f.tenant_id, upload_id)
+            .await
+            .expect("enqueue");
+        assert_eq!(
+            drain(&f, &context).await,
+            [dam_pipeline::worker::kind::FINALISE_UPLOAD]
+        );
+        let (asset_id, mime): (Uuid, String) =
+            sqlx::query_as("SELECT id, mime FROM assets WHERE filename = $1")
+                .bind(filename)
+                .fetch_one(&f.tenant)
+                .await
+                .expect("asset");
+        assert!(mime.starts_with(class), "{filename} sniffed as {mime}");
+
+        assert_eq!(
+            drain(&f, &context).await,
+            [dam_pipeline::worker::kind::DERIVE],
+            "finalisation queues the derive"
+        );
+
+        // What the derive queued, read from the table rather than from a claim, so a job that is queued but not
+        // yet due still counts. Indexed — an MP3 is still something somebody searches for — and nothing that
+        // reads a proxy.
+        let queued: Vec<String> = sqlx::query_scalar(
+            "SELECT kind FROM dam_global.jobs \
+              WHERE payload->>'asset_id' = $1 AND state = 'queued' ORDER BY kind",
+        )
+        .bind(asset_id.to_string())
+        .fetch_all(&f.global)
+        .await
+        .expect("queued jobs");
+        assert_eq!(
+            queued,
+            [dam_pipeline::worker::kind::INDEX],
+            "{filename}: no proxy will ever exist, so nothing that needs one may be queued"
+        );
+        drain(&f, &context).await;
+
+        // The verdict is on the row, in derivation's own words, and the asset API reads it from there.
+        let reason: Option<String> =
+            sqlx::query_scalar("SELECT no_preview_reason FROM assets WHERE id = $1")
+                .bind(asset_id)
+                .fetch_one(&f.tenant)
+                .await
+                .expect("verdict");
+        let reason = reason.unwrap_or_else(|| panic!("{filename}: no verdict was recorded"));
+        assert!(
+            reason.contains("no renderer can read this"),
+            "{filename}: {reason}"
+        );
+
+        // And a pass that runs anyway — queued before this change, or by a backfill — finishes rather than
+        // retrying. "No proxy" with a verdict is final; without one it is a derive still to come.
+        let analysed = dam_pipeline::similarity::analyse(&f.global, blob(&f), &f.slug, asset_id)
+            .await
+            .unwrap_or_else(|error| panic!("{filename}: similarity must not fail: {error}"));
+        assert!(analysed.is_none(), "{filename}: nothing to hash");
+        let enriched =
+            dam_pipeline::enrich::asset(&f.global, blob(&f), &ai(), &f.slug, f.tenant_id, asset_id)
+                .await
+                .unwrap_or_else(|error| panic!("{filename}: enrichment must not fail: {error}"));
+        assert!(
+            matches!(
+                enriched.outcome,
+                dam_pipeline::enrich::EnrichOutcome::Skipped(ref why) if why.contains("no preview")
+            ),
+            "{filename}: {:?}",
+            enriched.outcome
+        );
+    }
+
+    assert!(
+        transport.sent().is_empty(),
+        "a file with nothing to look at was sent to a model"
+    );
+}

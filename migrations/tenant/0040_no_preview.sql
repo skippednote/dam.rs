@@ -1,0 +1,31 @@
+-- Whether derivation has finished with nothing to show for an asset, and why.
+--
+-- Until this column existed, "no thumbnail" meant two different things and the system could only say one of
+-- them. An MP3, a WAV or a DOCX goes through derive like anything else; derive correctly decides that no
+-- renderer can draw it, reports that, and records nothing — so the row looked exactly like an upload the worker
+-- had not reached yet. The grid drew "Preview processing" on it forever, and the similarity and enrichment
+-- passes queued behind it waited for a proxy that was never going to exist: five attempts each, a dead letter
+-- each, and the whole cycle again on every re-derive.
+--
+-- ## A terminal outcome, not a fourth rendering state
+--
+-- Only the fact derive cannot otherwise leave behind is stored. "Rendered" is already the presence of a
+-- thumbnail row in `derivatives`, and "not reached yet" is the absence of both; a `preview_state` column with
+-- a `ready` value would be a second copy of the first fact, and the two would disagree the first time a
+-- derivative was reaped or re-rendered. So: NULL means "no verdict" — pending, or rendered — and a value means
+-- derive looked at this file and nothing it has can draw it.
+--
+-- ## The reason, rather than a boolean
+--
+-- The text is the renderer's own refusal ("no renderer can read this: …"), kept because the question an
+-- operator asks next is *why*, and the answer otherwise lives only in a worker log line that has rotated away.
+-- The wire carries only whether it is set: a grid cell draws "No preview", and the reason is for whoever is
+-- debugging the deployment rather than for every row of every page.
+--
+-- ## It is cleared, not just set
+--
+-- A deployment that later gains a renderer — libvips with a loader it lacked, or a document renderer — re-derives
+-- and gets a thumbnail. Derive clears the column when that happens, so the verdict describes the current build
+-- rather than the one that first saw the file.
+ALTER TABLE assets
+    ADD COLUMN no_preview_reason text;

@@ -19,7 +19,22 @@
 	import TierBadge from '$lib/components/state/TierBadge.svelte';
 	import RightsBadge from '$lib/components/state/RightsBadge.svelte';
 	import type { AssetSummary } from './types';
-	import { Archive, Broadcast, ImageBroken, Lock, Star } from 'phosphor-svelte';
+	// One module per icon, not the package root. The root re-exports every icon under two names, about
+	// 3,000 Svelte modules the dev server and the browser-mode tests compile on first import; the grid
+	// draws thirteen. The `…Icon` names because the bare ones are deprecated in phosphor-svelte 3.
+	import ArchiveIcon from 'phosphor-svelte/lib/ArchiveIcon';
+	import BroadcastIcon from 'phosphor-svelte/lib/BroadcastIcon';
+	import FileIcon from 'phosphor-svelte/lib/FileIcon';
+	import FileAudioIcon from 'phosphor-svelte/lib/FileAudioIcon';
+	import FileDocIcon from 'phosphor-svelte/lib/FileDocIcon';
+	import FileImageIcon from 'phosphor-svelte/lib/FileImageIcon';
+	import FilePdfIcon from 'phosphor-svelte/lib/FilePdfIcon';
+	import FileTextIcon from 'phosphor-svelte/lib/FileTextIcon';
+	import FileVideoIcon from 'phosphor-svelte/lib/FileVideoIcon';
+	import FileZipIcon from 'phosphor-svelte/lib/FileZipIcon';
+	import ImageBrokenIcon from 'phosphor-svelte/lib/ImageBrokenIcon';
+	import LockIcon from 'phosphor-svelte/lib/LockIcon';
+	import StarIcon from 'phosphor-svelte/lib/StarIcon';
 
 	let {
 		items,
@@ -72,6 +87,26 @@
 	} = $props();
 
 	const thumbnail = $derived(thumbnailProp ?? ((url: string) => url));
+
+	/**
+	 * The file-type icon a cell draws in place of a preview that will never exist.
+	 *
+	 * By family rather than per format: the cell is a few hundred pixels wide, and what it has to say is "this
+	 * is a sound file" or "this is a document", which is the question somebody scanning a grid is asking.
+	 */
+	function fileType(mime: string): { icon: typeof FileIcon; kind: string } {
+		const [family] = mime.split('/');
+		if (family === 'audio') return { icon: FileAudioIcon, kind: 'audio' };
+		if (family === 'video') return { icon: FileVideoIcon, kind: 'video' };
+		if (family === 'image') return { icon: FileImageIcon, kind: 'image' };
+		if (mime === 'application/pdf') return { icon: FilePdfIcon, kind: 'pdf' };
+		if (/zip|compressed|x-tar|gzip|x-7z|x-rar/.test(mime))
+			return { icon: FileZipIcon, kind: 'archive' };
+		if (/wordprocessingml|msword|opendocument\.text|rtf/.test(mime))
+			return { icon: FileDocIcon, kind: 'document' };
+		if (family === 'text') return { icon: FileTextIcon, kind: 'text' };
+		return { icon: FileIcon, kind: 'file' };
+	}
 
 	let viewport = $state<HTMLDivElement | null>(null);
 	/** Index within `items` of the cell holding the tab stop. */
@@ -324,17 +359,32 @@
 										A placeholder rather than an empty box, and it says *why*: between an upload
 										finishing and the worker deriving it there is no thumbnail, and "processing" is
 										the honest label for that. An empty cell reads as a broken image.
+
+										`no_preview` first, because it is the one answer that is final. Derivation has
+										looked at the file and nothing this deployment has can draw it — an MP3, a DOCX —
+										so "processing" would be a promise nobody keeps, and "archived · preview pending"
+										would be just as wrong for an archived one. The file type is the useful thing
+										left to show.
 									-->
 									<div
 										class="image-well flex min-h-0 flex-1 flex-col items-center justify-center gap-2 text-[10px]
 										       text-muted"
 										data-testid="thumbnail-placeholder"
 									>
-										{#if asset.tier === 'archive'}
-											<Archive size={22} aria-hidden="true" />
+										{#if asset.no_preview}
+											{@const type = fileType(asset.mime)}
+											<type.icon
+												size={22}
+												aria-hidden="true"
+												data-testid="file-type-icon"
+												data-file-type={type.kind}
+											/>
+											<span>No preview</span>
+										{:else if asset.tier === 'archive'}
+											<ArchiveIcon size={22} aria-hidden="true" />
 											<span>Original archived · preview pending</span>
 										{:else}
-											<ImageBroken size={22} aria-hidden="true" />
+											<ImageBrokenIcon size={22} aria-hidden="true" />
 											<span>Preview processing</span>
 										{/if}
 									</div>
@@ -367,7 +417,7 @@
 											class="shrink-0 rounded px-1 text-sm leading-none
 										       {asset.is_favourite ? 'text-accent' : 'text-muted hover:text-fg'}"
 										>
-											<Star
+											<StarIcon
 												size={15}
 												weight={asset.is_favourite ? 'fill' : 'regular'}
 												aria-hidden="true"
@@ -389,7 +439,7 @@
 												title={`Published ${new Date(asset.published_at).toLocaleString()}`}
 												class="inline-flex items-center gap-1 rounded-md border border-state-neutral bg-surface px-2 py-0.5 text-xs text-fg"
 											>
-												<Broadcast size={12} aria-hidden="true" />
+												<BroadcastIcon size={12} aria-hidden="true" />
 												Public
 											</span>
 										{/if}
@@ -408,7 +458,7 @@
 												title="Under legal hold — cannot be deleted"
 												class="inline-flex items-center gap-1 rounded-md border border-state-neutral bg-surface px-2 py-0.5 text-xs text-fg"
 											>
-												<Lock size={12} aria-hidden="true" />
+												<LockIcon size={12} aria-hidden="true" />
 												Held
 											</span>
 										{/if}
@@ -422,7 +472,7 @@
 												class="rounded bg-raised px-1 text-[10px] text-muted tabular-nums"
 												title="Average rating"
 											>
-												<Star size={10} weight="fill" aria-hidden="true" />
+												<StarIcon size={10} weight="fill" aria-hidden="true" />
 												{asset.average_stars.toFixed(1)}
 											</span>
 										{/if}

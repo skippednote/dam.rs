@@ -79,6 +79,23 @@ impl Derived {
             .chain(self.already.iter())
             .any(|name| profiles::by_name(name).is_some_and(|profile| profile.role == "thumbnail"))
     }
+
+    /// Why nothing can be drawn for this asset, when that is what derivation concluded.
+    ///
+    /// `Some` only when there is no thumbnail *and* the thumbnail profile was refused as unreadable — a verdict
+    /// about the file, not a render still to come. This is what [`asset`] persists, and what the worker reads to
+    /// decide whether the passes that need a proxy are worth queueing at all.
+    pub fn no_preview(&self) -> Option<&str> {
+        if self.has_thumbnail() {
+            return None;
+        }
+        self.refused
+            .iter()
+            .find(|(name, _)| {
+                profiles::by_name(name).is_some_and(|profile| profile.role == "thumbnail")
+            })
+            .map(|(_, reason)| reason.as_str())
+    }
 }
 
 /// Renders every built-in profile for `asset_id`.
@@ -294,12 +311,22 @@ pub async fn asset(
         }
     }
 
-    Ok(Derived {
+    let derived = Derived {
         asset_id,
         rendered,
         already,
         refused,
-    })
+    };
+
+    // The verdict is persisted, not only logged. A refusal that lived only in a log line left the row looking
+    // exactly like an upload the worker had not reached: the grid drew "Preview processing" on every MP3 forever,
+    // and nothing downstream could tell "never" from "not yet". Written on every run, so a deployment that has
+    // since gained a renderer clears it the moment a thumbnail appears.
+    let mut conn = TenantConn::begin(global, slug).await?;
+    dam_db::assets::record_no_preview(conn.executor(), asset_id, derived.no_preview()).await?;
+    conn.commit().await?;
+
+    Ok(derived)
 }
 
 /// What rendering one tenant conversion produced.

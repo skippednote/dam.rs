@@ -25,8 +25,9 @@ const WEBP_1PX = 'UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==';
 function summary(index: number) {
 	return {
 		id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
-		filename: `campaign-${String(index).padStart(4, '0')}.jpg`,
-		mime: 'image/jpeg',
+		// Index 4 is a voice memo: a file derivation has looked at and nothing can draw (see `no_preview`).
+		filename: `campaign-${String(index).padStart(4, '0')}.${index === 4 ? 'mp3' : 'jpg'}`,
+		mime: index === 4 ? 'audio/mpeg' : 'image/jpeg',
 		bytes: 2_400_000 + index * 1024,
 		width: 4000,
 		height: 3000,
@@ -54,7 +55,9 @@ function summary(index: number) {
 		published_at: index % 3 === 0 ? '2026-08-01T09:00:00Z' : null,
 		// Held, on every fifth asset: like publication, this has to read as a per-asset fact rather than a
 		// property of the page — and a person assembling a selection to delete needs it while they choose.
-		legal_hold: index % 5 === 0
+		legal_hold: index % 5 === 0,
+		// Final, unlike a null `thumbnail_url` on its own, which means "not rendered yet".
+		no_preview: index === 4
 	};
 }
 
@@ -1025,6 +1028,25 @@ test('an asset with a thumbnail renders it, and one without says it is processin
 	await expect(cells.nth(3).getByTestId('thumbnail-placeholder')).toHaveText('Preview processing');
 
 	expect(recorder.urls.some((url) => url.includes('/d/absolute-token'))).toBe(true);
+});
+
+test('a file nothing can draw says there is no preview, not that one is processing', async ({
+	page
+}) => {
+	// Index 4 is an MP3 derivation has finished with. Before `no_preview` it looked exactly like index 3 — no
+	// thumbnail — and the cell said "Preview processing" forever, about a preview no worker would ever make.
+	await connect(page);
+	await page.goto('/assets');
+	await expect(page.getByRole('grid')).toBeVisible();
+
+	const placeholder = page.getByRole('gridcell').nth(4).getByTestId('thumbnail-placeholder');
+	await expect(placeholder).toHaveText('No preview');
+	await expect(placeholder.getByTestId('file-type-icon')).toHaveAttribute(
+		'data-file-type',
+		'audio'
+	);
+	// And it stays a file-type cell: no `<img>` pointing at a thumbnail that does not exist.
+	await expect(page.getByRole('gridcell').nth(4).locator('img')).toHaveCount(0);
 });
 
 test('a root-relative thumbnail URL is resolved against the API, not the page', async ({

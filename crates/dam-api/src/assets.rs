@@ -770,5 +770,6 @@ pub fn summary_of(row: &assets::Summary) -> AssetSummary {
         has_attachment: false,
         published_at: row.published_at,
         legal_hold: row.legal_hold,
+        no_preview: row.no_preview,
     }
 }
