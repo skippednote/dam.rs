@@ -26,7 +26,7 @@
 //! environment cleared, and delivery is a signed redirect rather than a served file.
 
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// The default `clamd` stream ceiling. Matches `StreamMaxLength` out of the box.
@@ -87,21 +87,42 @@ impl Scanner {
         &self.address
     }
 
-    /// Scans `bytes`.
+    /// The stream ceiling: anything larger is accepted unscanned (see the module docs).
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// The verdict for an object of `size` bytes that is decided by its size alone, if there is one.
     ///
-    /// Takes a slice rather than a reader because the caller already holds the object: the store's `get`
-    /// returns the whole body, and a streaming variant would only matter above the size ceiling where this
-    /// declines to scan at all.
+    /// Public so a caller can ask *before* fetching anything. The ceiling used to be checked only after the
+    /// whole object had been downloaded into memory, which meant a 20 GB master was pulled in full to be told
+    /// it was too large to scan — the one file the check existed to avoid reading.
+    pub fn too_large(&self, size: u64) -> Option<Verdict> {
+        (size > self.max_bytes).then_some(Verdict::TooLarge {
+            bytes: size,
+            limit: self.max_bytes,
+        })
+    }
+
+    /// Scans `bytes`.
     pub async fn scan(&self, bytes: &[u8]) -> Result<Verdict, Error> {
-        let size = bytes.len() as u64;
-        if size > self.max_bytes {
-            return Ok(Verdict::TooLarge {
-                bytes: size,
-                limit: self.max_bytes,
-            });
+        self.scan_reader(bytes, bytes.len() as u64).await
+    }
+
+    /// Scans `size` bytes read from `reader`, a chunk at a time.
+    ///
+    /// A reader rather than a slice so the worker can scan from the file it spooled the object into, holding
+    /// one chunk rather than the object. `size` is what the caller already knows from `HEAD`; the ceiling is
+    /// checked against it before the reader is touched or the scanner contacted.
+    pub async fn scan_reader<R>(&self, reader: R, size: u64) -> Result<Verdict, Error>
+    where
+        R: AsyncRead + Unpin,
+    {
+        if let Some(verdict) = self.too_large(size) {
+            return Ok(verdict);
         }
 
-        let reply = tokio::time::timeout(TIMEOUT, self.instream(bytes))
+        let reply = tokio::time::timeout(TIMEOUT, self.instream(reader))
             .await
             .map_err(|_| Error::Unreachable {
                 address: self.address.clone(),
@@ -118,17 +139,23 @@ impl Scanner {
         parse(&reply)
     }
 
-    async fn instream(&self, bytes: &[u8]) -> std::io::Result<String> {
+    async fn instream<R>(&self, mut reader: R) -> std::io::Result<String>
+    where
+        R: AsyncRead + Unpin,
+    {
         let mut stream = TcpStream::connect(&self.address).await?;
         // The `z` prefix asks for NUL-terminated replies, which is what makes the response framing
         // unambiguous — the newline form (`n`) cannot be distinguished from a signature name containing one.
         stream.write_all(b"zINSTREAM\0").await?;
 
-        for chunk in bytes.chunks(CHUNK) {
-            stream
-                .write_all(&(chunk.len() as u32).to_be_bytes())
-                .await?;
-            stream.write_all(chunk).await?;
+        let mut chunk = vec![0u8; CHUNK];
+        loop {
+            let read = reader.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            stream.write_all(&(read as u32).to_be_bytes()).await?;
+            stream.write_all(&chunk[..read]).await?;
         }
         // A zero-length chunk is end of stream. Without it clamd waits forever and this times out, which is
         // the one framing mistake that presents as "the scanner is down".
@@ -220,6 +247,76 @@ mod tests {
                 bytes: 64,
                 limit: 10
             }
+        );
+    }
+
+    /// The ceiling is decided from the size the caller already has, before the reader is touched: a reader
+    /// that fails on its first read would turn this into `Unreachable` if it were read at all.
+    #[tokio::test]
+    async fn an_oversized_stream_is_declined_without_being_read() {
+        struct Unreadable;
+        impl AsyncRead for Unreadable {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("an oversized object was read")))
+            }
+        }
+
+        let scanner = Scanner::new("127.0.0.1:1", 10);
+        assert_eq!(
+            scanner
+                .scan_reader(Unreadable, 20 * 1024 * 1024 * 1024)
+                .await
+                .expect("declined by size alone"),
+            Verdict::TooLarge {
+                bytes: 20 * 1024 * 1024 * 1024,
+                limit: 10
+            }
+        );
+    }
+
+    /// What reaches `clamd` from a reader is exactly what the reader held, across chunk boundaries — the
+    /// streaming loop is what replaced slicing a buffer, and a dropped or repeated chunk would scan a file
+    /// that is not the upload.
+    #[tokio::test]
+    async fn a_streamed_scan_sends_exactly_the_bytes_it_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr").to_string();
+        let received = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut command = [0u8; 10];
+            socket.read_exact(&mut command).await.expect("command");
+            let mut body = Vec::new();
+            loop {
+                let mut length = [0u8; 4];
+                socket.read_exact(&mut length).await.expect("length");
+                let length = u32::from_be_bytes(length) as usize;
+                if length == 0 {
+                    break;
+                }
+                let mut chunk = vec![0u8; length];
+                socket.read_exact(&mut chunk).await.expect("chunk");
+                body.extend_from_slice(&chunk);
+            }
+            socket.write_all(b"stream: OK\0").await.expect("reply");
+            body
+        });
+
+        let payload: Vec<u8> = (0..(3 * CHUNK + 17)).map(|i| (i % 253) as u8).collect();
+        let scanner = Scanner::new(address, DEFAULT_MAX_SCAN_BYTES);
+        assert_eq!(
+            scanner
+                .scan_reader(payload.as_slice(), payload.len() as u64)
+                .await
+                .expect("scan"),
+            Verdict::Clean
+        );
+        assert!(
+            received.await.expect("fake clamd") == payload,
+            "clamd must receive the stream byte for byte"
         );
     }
 

@@ -27,6 +27,7 @@ pub mod metering;
 pub mod signing;
 pub mod similarity;
 pub mod source;
+mod spool;
 pub mod tiering;
 pub mod transfer;
 pub mod webhooks;
