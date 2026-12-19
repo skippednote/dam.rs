@@ -183,12 +183,88 @@ failing readiness over it would pull a replica out of rotation for something tha
 metadata write.
 
 Metrics are `damrs_http_requests_total` and `damrs_http_request_duration_seconds` by method and **route
-template**, plus `damrs_jobs` by kind and state. The route label is the template (`/assets/{asset_id}`) and
+template**, plus the queue gauges below. The route label is the template (`/assets/{asset_id}`) and
 never the URI — a label per asset id is a million series and a monitoring outage. Status is a class (`2xx`,
 `4xx`, `5xx`) rather than a code, because the questions asked of it are answered by the class.
 
+| Gauge | Labels | What it is |
+|---|---|---|
+| `damrs_jobs` | `kind`, `state` | Jobs in every state except `succeeded`. Finished work is history, not depth, and counting it read the whole table on every scrape. |
+| `damrs_jobs_ready` | none | Queued jobs whose `run_after` has passed: what a free worker would start now. **Scale workers on this.** |
+| `damrs_jobs_oldest_ready_age_seconds` | none | How long the longest-waiting ready job has been runnable. `0` when nothing is ready. |
+
+All three are read on scrape, in one statement over the unfinished jobs (`jobs_unfinished_idx`), so a scrape
+costs in proportion to the backlog and not to every job ever run. None carries a tenant label, and none may: a
+tenant goes on spans, and a thousand tenants on a label is a thousand series per metric.
+
 `damrs_jobs{state="dead"}` is the one worth alerting on: a worker failing every derivative looks identical
-from outside to one with nothing to do.
+from outside to one with nothing to do. `damrs_jobs_oldest_ready_age_seconds` is the one to alert on for
+latency: a backlog of five is fine unless one of them has waited an hour.
+
+`damrs_jobs_ready` rather than `damrs_jobs{state="queued"}` for scaling, because `queued` includes work deferred
+into the future — a retry's backoff, a provider's `Retry-After`, a restore poll that comes back in an hour. No
+number of extra workers starts any of that sooner, and scaling on it buys workers that idle.
+
+### Publishing queue depth to CloudWatch
+
+Worker autoscaling in AWS (`terraform/aws-prod`) tracks `QueuedJobs` in the `DamRs` namespace (the
+`queue_metric_namespace` variable), with no dimensions, divided by the worker service's `RunningTaskCount`.
+`damd` serves Prometheus text, not CloudWatch metrics, so something has to scrape `/metrics` and put
+`damrs_jobs_ready` there as `QueuedJobs`. The least machinery is an ADOT collector sidecar in the `damd` task:
+
+```yaml
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: damd
+          scrape_interval: 60s
+          metrics_path: /metrics
+          authorization:
+            type: Bearer
+            credentials_file: /run/secrets/metrics_token   # the same value as DAMRS_SERVER__METRICS_TOKEN
+          static_configs:
+            - targets: ["localhost:8080"]
+          metric_relabel_configs:
+            # Only the gauges CloudWatch needs; per-route HTTP series would be billed as custom metrics.
+            - source_labels: [__name__]
+              regex: damrs_jobs_ready|damrs_jobs_oldest_ready_age_seconds
+              action: keep
+processors:
+  metricstransform:
+    transforms:
+      - include: damrs_jobs_ready
+        action: update
+        new_name: QueuedJobs
+      - include: damrs_jobs_oldest_ready_age_seconds
+        action: update
+        new_name: OldestReadyJobAgeSeconds
+  resource:
+    attributes:
+      # The scrape adds job/instance; the scaling policy reads the metric with no dimensions at all.
+      - { key: service.name, action: delete }
+      - { key: service.instance.id, action: delete }
+exporters:
+  awsemf:
+    namespace: DamRs
+    dimension_rollup_option: NoDimensionRollup
+    metric_declarations:
+      - dimensions: [[]]
+        metric_name_selectors: [QueuedJobs, OldestReadyJobAgeSeconds]
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      processors: [metricstransform, resource]
+      exporters: [awsemf]
+```
+
+The task role needs `logs:CreateLogStream` and `logs:PutLogEvents` on the EMF log group (`awsemf` publishes
+through CloudWatch Logs). Every `damd` task publishes the same fleet-wide number, which is what the scaling
+policy expects: it reads the `Average`, and the alarm on the metric going missing reads the `SampleCount`.
+The CloudWatch agent's Prometheus support does the same job with its own config shape; either way, check
+that `aws cloudwatch get-metric-statistics --namespace DamRs --metric-name QueuedJobs` returns datapoints with
+no dimensions before relying on the policy.
 
 ## Rate limiting
 

@@ -237,7 +237,13 @@ impl Metrics {
         {
             out.push_str(&format!("# TYPE {name} gauge\n"));
             for (labels, value) in series {
-                out.push_str(&format!("{name}{{{labels}}} {value}\n"));
+                // An unlabelled series is written bare. `name{} 1` parses in Prometheus itself, but not in every
+                // scraper that reads this format, and a fleet-wide gauge has no labels to put there.
+                if labels.is_empty() {
+                    out.push_str(&format!("{name} {value}\n"));
+                } else {
+                    out.push_str(&format!("{name}{{{labels}}} {value}\n"));
+                }
             }
         }
 
@@ -342,6 +348,18 @@ mod tests {
             !metrics.render().contains("damrs_jobs{"),
             "a drained queue that keeps reporting its last depth is an alert nobody can clear"
         );
+    }
+
+    #[test]
+    fn an_unlabelled_gauge_is_written_without_braces() {
+        let metrics = Metrics::new();
+        metrics.set_gauge("damrs_jobs_ready", vec![(String::new(), 7)]);
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains("\ndamrs_jobs_ready 7\n"),
+            "a fleet-wide gauge is one bare series: {rendered}"
+        );
+        assert!(!rendered.contains("damrs_jobs_ready{"), "{rendered}");
     }
 
     #[test]

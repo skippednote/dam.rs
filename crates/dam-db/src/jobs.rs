@@ -496,13 +496,53 @@ pub async fn heartbeat(
     held(result.rows_affected(), job, worker)
 }
 
-/// Queue depth per state, for the health endpoint and for deciding whether the
-/// backlog needs more workers.
-pub async fn depth(pool: &PgPool) -> Result<Vec<(String, i64)>, Error> {
-    let rows = sqlx::query_as(
-        "SELECT state::text, count(*) FROM dam_global.jobs GROUP BY state ORDER BY state",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+/// What the queue looks like right now: the numbers `/metrics` exports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Depth {
+    /// `(kind, state, jobs)` for every state but `succeeded`, ordered by kind then state.
+    pub by_kind_state: Vec<(String, String, i64)>,
+    /// Queued jobs whose `run_after` has passed: what a free worker would start now. The number to scale
+    /// workers on. `queued` alone also counts work deferred into the future — a backoff, a provider's
+    /// `Retry-After`, a poll that comes back in an hour — which no number of extra workers can start sooner.
+    pub ready: i64,
+    /// Seconds since the longest-waiting ready job became runnable; zero when none is. The other half of
+    /// autoscaling: a backlog of five is fine unless one of them has waited an hour.
+    pub oldest_ready_secs: i64,
+}
+
+/// The statement behind [`depth`]. Public so a test can `EXPLAIN` exactly what it runs.
+///
+/// Whole seconds, rounded down: the gauge is an integer, and a fraction of a second is noise at any threshold
+/// anybody would alarm on.
+#[doc(hidden)]
+pub const DEPTH_SQL: &str = "SELECT kind, state, count(*), \
+            count(*) FILTER (WHERE state = 'queued' AND run_after <= now()), \
+            floor(extract(epoch FROM now() - min(run_after) FILTER ( \
+                WHERE state = 'queued' AND run_after <= now())))::bigint \
+     FROM dam_global.jobs \
+     WHERE state <> 'succeeded' \
+     GROUP BY kind, state \
+     ORDER BY kind, state";
+
+/// Reads [`Depth`] in one statement, in proportion to the work not yet finished rather than to the history.
+///
+/// `succeeded` is left out, and that is the point. It was counted with everything else by a `GROUP BY` over the
+/// whole table, and finished jobs are almost all of the table and never leave it, so every scrape read every
+/// job ever run. It is not queue depth either: a count of finished work belongs in a counter, and as a gauge it
+/// is the size of whatever history is retained, which says nothing about load. The remaining states are served by `jobs_unfinished_idx`, which holds exactly them, as an
+/// index-only scan.
+///
+/// # Errors
+/// Any database failure.
+pub async fn depth(pool: &PgPool) -> Result<Depth, Error> {
+    let rows: Vec<(String, String, i64, i64, Option<i64>)> =
+        sqlx::query_as(DEPTH_SQL).fetch_all(pool).await?;
+
+    let mut depth = Depth::default();
+    for (kind, state, jobs, ready, waited) in rows {
+        depth.ready += ready;
+        depth.oldest_ready_secs = depth.oldest_ready_secs.max(waited.unwrap_or(0));
+        depth.by_kind_state.push((kind, state, jobs));
+    }
+    Ok(depth)
 }
