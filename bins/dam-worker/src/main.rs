@@ -120,7 +120,14 @@ async fn main() -> anyhow::Result<()> {
         "dam-worker starting"
     );
 
-    dam_pipeline::worker::run(Arc::new(context), shutdown()).await;
+    let options = dam_pipeline::worker::Options {
+        retention: dam_db::jobs::Retention::from_days(
+            cfg.jobs.keep_succeeded_days,
+            cfg.jobs.keep_dead_days,
+        ),
+        ..Default::default()
+    };
+    dam_pipeline::worker::run(Arc::new(context), options, shutdown()).await;
     tracing::info!("dam-worker stopped");
     Ok(())
 }

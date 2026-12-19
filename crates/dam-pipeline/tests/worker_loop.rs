@@ -141,6 +141,7 @@ async fn a_job_longer_than_its_lease_is_not_reclaimed_while_its_worker_lives() {
         Options {
             lease,
             concurrency: 1,
+            ..Default::default()
         },
         move |_context, job: Job| {
             let counted = Arc::clone(&counted);
@@ -207,6 +208,7 @@ async fn a_dead_workers_job_is_reclaimed_once_its_lease_lapses() {
         Options {
             lease,
             concurrency: 1,
+            ..Default::default()
         },
         move |_context, job: Job| {
             let signal = Arc::clone(&signal);
@@ -232,6 +234,7 @@ async fn a_dead_workers_job_is_reclaimed_once_its_lease_lapses() {
         Options {
             lease,
             concurrency: 1,
+            ..Default::default()
         },
         |_context, _job: Job| async { Ok::<(), dam_pipeline::Error>(()) },
     );
@@ -261,6 +264,7 @@ async fn claimed_jobs_run_at_the_same_time() {
         Options {
             lease: Duration::from_secs(30),
             concurrency,
+            ..Default::default()
         },
         move |_context, job: Job| {
             let barrier = Arc::clone(&shared);
@@ -300,6 +304,7 @@ async fn a_panicking_job_fails_and_the_worker_keeps_going() {
             lease: Duration::from_secs(30),
             // One slot: the second job can only run if the worker survived the first.
             concurrency: 1,
+            ..Default::default()
         },
         |_context, job: Job| async move {
             if job.kind == "boom" {
@@ -322,4 +327,65 @@ async fn a_panicking_job_fails_and_the_worker_keeps_going() {
 
     let _ = worker.stop.send(());
     worker.task.await.expect("worker stops cleanly");
+}
+
+#[tokio::test]
+async fn the_worker_prunes_finished_jobs_past_their_retention() {
+    // Finished jobs were never deleted, so the queue table only grew. The worker now prunes on the sweep it
+    // already runs, starting at boot, so no cron has to exist for the table to stay bounded.
+    let f = fixture().await;
+    let finished = |age: &'static str| {
+        let global = f.global.clone();
+        let tenant_id = f.tenant_id;
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO dam_global.jobs (id, tenant_id, kind, state, finished_at) \
+                 VALUES (gen_random_uuid(), $1, 'derive', 'succeeded', now() - $2::interval) RETURNING id",
+            )
+            .bind(tenant_id)
+            .bind(age)
+            .fetch_one(&global)
+            .await
+            .expect("finished job")
+        }
+    };
+    let old = finished("30 days").await;
+    let recent = finished("1 hour").await;
+
+    let worker = start(
+        context(&f, "w-prune"),
+        Options::default(),
+        |_context, _job: Job| async { Ok::<(), dam_pipeline::Error>(()) },
+    );
+
+    let gone = async {
+        loop {
+            let left: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM dam_global.jobs WHERE id = $1")
+                    .bind(old)
+                    .fetch_one(&f.global)
+                    .await
+                    .expect("count");
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone)
+        .await
+        .expect("a job finished thirty days ago is still there; the worker never pruned it");
+
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM dam_global.jobs WHERE id = $1")
+        .bind(recent)
+        .fetch_one(&f.global)
+        .await
+        .expect("count");
+    assert_eq!(
+        kept, 1,
+        "a job finished an hour ago is inside the retention"
+    );
+
+    let _ = worker.stop.send(());
+    let _ = worker.task.await;
 }

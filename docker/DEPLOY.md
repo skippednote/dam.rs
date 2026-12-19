@@ -40,6 +40,22 @@ The three that have no safe default:
 role, IRSA, or environment. Set it only for MinIO, Ceph, SeaweedFS or another gateway, in which case
 `storage.access_key_id` and `storage.secret_access_key` become required.
 
+### Job retention
+
+The worker deletes finished jobs from `dam_global.jobs` on its five-minute sweep, at most 20 batches of 1,000
+per worker per pass, each batch its own short transaction.
+
+| Key | Default | Deletes |
+|---|---|---|
+| `DAMRS_JOBS__KEEP_SUCCEEDED_DAYS` | `7` | `succeeded` and `cancelled` jobs this many days after they finished |
+| `DAMRS_JOBS__KEEP_DEAD_DAYS` | `30` | `dead` jobs this many days after they died |
+
+`0` keeps that class forever. Keep dead jobs at least as long as anyone might want to look at them or put them
+back. A dead upload finalisation is also what stops the abandoned-upload sweep re-finalising an upload that
+cannot finish: once it is pruned, the next sweep queues that upload's finalisation again, it runs out of
+attempts and dies again, so an unfinishable upload costs one round of retries per `KEEP_DEAD_DAYS` rather than
+one every five minutes.
+
 ## Bring your own key (G10·3)
 
 `DAMRS_STORAGE__SSE_KMS_KEY_ID` encrypts every object under a customer-managed KMS key instead of the
