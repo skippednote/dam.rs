@@ -468,7 +468,7 @@ async fn the_worker_runs_it_and_queues_the_reindex(f: &Fixture) {
     dam_pipeline::worker::handle(&context, job)
         .await
         .expect("handle");
-    dam_db::jobs::complete(&f.global, job_id)
+    dam_db::jobs::complete(&f.global, job, "bulk-test-worker")
         .await
         .expect("complete");
 

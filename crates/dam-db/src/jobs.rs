@@ -7,7 +7,9 @@
 //!
 //! A claimed job carries `lease_expires_at`. A worker that dies has its work reclaimed
 //! when the lease lapses — reclaim happens inside [`claim`], so there is no reaper
-//! process to deploy, monitor, or forget to run. Long jobs renew with [`heartbeat`].
+//! process to deploy, monitor, or forget to run. A running job renews with [`heartbeat`], and finishing it
+//! ([`complete`], [`fail`]) is fenced on the claim, so a worker that lost its lease cannot overwrite the row
+//! of the worker that took over.
 //!
 //! ## Fairness
 //!
@@ -332,43 +334,103 @@ pub async fn reclaim_expired(pool: &PgPool) -> Result<u64, Error> {
     Ok(result.rows_affected())
 }
 
-/// Marks a job succeeded.
-pub async fn complete(pool: &PgPool, id: Uuid) -> Result<(), Error> {
-    sqlx::query(
+/// Marks a job succeeded. Only the holder of this claim may.
+///
+/// Fenced on the claim, not just the id: `locked_by` *and* `attempts`, which [`claim`] bumps on every claim and
+/// so names one claim of one job. Without the fence a worker whose lease lapsed mid-run — a model call that
+/// outlived it, a database blip that cost it two heartbeats — would finish late and mark `succeeded` a job
+/// another worker had since reclaimed and was still running, or one that had gone back to `queued`. The worker
+/// id alone is not enough: a process can lose a lease and then reclaim the same job into another of its own
+/// slots, and the two runs would share a `locked_by`.
+///
+/// # Errors
+/// [`Error::LeaseLost`] when this claim no longer holds the job; the caller must leave the row alone.
+pub async fn complete(pool: &PgPool, job: &Job, worker: &str) -> Result<(), Error> {
+    let result = sqlx::query(
         "UPDATE dam_global.jobs \
          SET state = 'succeeded', locked_by = NULL, lease_expires_at = NULL, \
              finished_at = now(), updated_at = now() \
-         WHERE id = $1",
+         WHERE id = $1 AND locked_by = $2 AND attempts = $3 AND state = 'running'",
     )
-    .bind(id)
+    .bind(job.id)
+    .bind(worker)
+    .bind(job.attempts)
     .execute(pool)
     .await?;
-    Ok(())
+    held(result.rows_affected(), job, worker)
 }
 
-/// Records a failure: back off and retry, or go dead once attempts are exhausted.
+/// Records a failure: back off and retry, or go dead once attempts are exhausted. Only the holder of this
+/// claim may, for the reason [`complete`] gives.
 ///
 /// Backoff is exponential on attempt count, capped at an hour. The cap matters more
 /// than the curve — uncapped doubling reaches days, at which point a transient outage
 /// has effectively lost the work.
-pub async fn fail(pool: &PgPool, id: Uuid, error: &str) -> Result<(), Error> {
-    sqlx::query(
+///
+/// # Errors
+/// [`Error::LeaseLost`] when this claim no longer holds the job.
+pub async fn fail(pool: &PgPool, job: &Job, worker: &str, error: &str) -> Result<(), Error> {
+    record_failure(pool, job, worker, error, false).await
+}
+
+/// Records a failure that no retry will fix, and dead-letters the job now.
+///
+/// The queue counts attempts and backs off; it has no way to know that a malformed file will still be
+/// malformed in four minutes. One statement rather than "spend the attempts, then fail", because the fence is
+/// on `attempts`: bumping it first would fence the job off from its own holder.
+///
+/// # Errors
+/// [`Error::LeaseLost`] when this claim no longer holds the job.
+pub async fn fail_permanently(
+    pool: &PgPool,
+    job: &Job,
+    worker: &str,
+    error: &str,
+) -> Result<(), Error> {
+    record_failure(pool, job, worker, error, true).await
+}
+
+async fn record_failure(
+    pool: &PgPool,
+    job: &Job,
+    worker: &str,
+    error: &str,
+    permanent: bool,
+) -> Result<(), Error> {
+    // `CASE` arms read the row as it was before this `UPDATE`, so `attempts` in the `state` arm is the claim's
+    // count, not the `max_attempts` a permanent failure writes.
+    let result = sqlx::query(
         "UPDATE dam_global.jobs \
-         SET state = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END, \
+         SET state = CASE WHEN $5 OR attempts >= max_attempts THEN 'dead' ELSE 'queued' END, \
+             attempts = CASE WHEN $5 THEN greatest(attempts, max_attempts) ELSE attempts END, \
              locked_by = NULL, \
              lease_expires_at = NULL, \
-             last_error = $2, \
+             last_error = $4, \
              run_after = now() + make_interval( \
                  secs => least(3600, power(2, least(attempts, 12))::double precision) \
              ), \
-             finished_at = CASE WHEN attempts >= max_attempts THEN now() ELSE NULL END, \
+             finished_at = CASE WHEN $5 OR attempts >= max_attempts THEN now() ELSE NULL END, \
              updated_at = now() \
-         WHERE id = $1",
+         WHERE id = $1 AND locked_by = $2 AND attempts = $3 AND state = 'running'",
     )
-    .bind(id)
+    .bind(job.id)
+    .bind(worker)
+    .bind(job.attempts)
     .bind(error)
+    .bind(permanent)
     .execute(pool)
     .await?;
+    held(result.rows_affected(), job, worker)
+}
+
+/// Turns "the fenced `UPDATE` matched nothing" into the error that says why.
+fn held(rows: u64, job: &Job, worker: &str) -> Result<(), Error> {
+    if rows == 0 {
+        return Err(Error::LeaseLost {
+            job_id: job.id,
+            worker: worker.to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -405,35 +467,33 @@ pub async fn has_dead(
     Ok(found.is_some())
 }
 
-/// Extends a lease. Only the holder may.
+/// Extends a lease. Only the holder of this claim may.
 ///
-/// The `locked_by` check is not paranoia: without it a worker that had its lease
-/// reclaimed could keep renewing a job another worker is now running, and the two
-/// would race with no error anywhere.
+/// The fence is not paranoia: without it a worker that had its lease reclaimed could
+/// keep renewing a job another worker is now running, and the two would race with no
+/// error anywhere. It is on the claim (`locked_by` and `attempts`) rather than the worker
+/// alone for the reason [`complete`] gives.
+///
+/// # Errors
+/// [`Error::LeaseLost`] when this claim no longer holds the job: the caller must stop.
 pub async fn heartbeat(
     pool: &PgPool,
-    id: Uuid,
+    job: &Job,
     worker: &str,
     lease: Duration,
 ) -> Result<(), Error> {
     let result = sqlx::query(
         "UPDATE dam_global.jobs \
-         SET lease_expires_at = now() + make_interval(secs => $3), updated_at = now() \
-         WHERE id = $1 AND locked_by = $2 AND state = 'running'",
+         SET lease_expires_at = now() + make_interval(secs => $4), updated_at = now() \
+         WHERE id = $1 AND locked_by = $2 AND attempts = $3 AND state = 'running'",
     )
-    .bind(id)
+    .bind(job.id)
     .bind(worker)
+    .bind(job.attempts)
     .bind(lease.as_secs_f64())
     .execute(pool)
     .await?;
-
-    if result.rows_affected() == 0 {
-        return Err(Error::LeaseLost {
-            job_id: id,
-            worker: worker.to_owned(),
-        });
-    }
-    Ok(())
+    held(result.rows_affected(), job, worker)
 }
 
 /// Queue depth per state, for the health endpoint and for deciding whether the

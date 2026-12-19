@@ -232,7 +232,7 @@ async fn run_one(f: &Fixture, context: &dam_pipeline::worker::Context, kind: &st
     dam_pipeline::worker::handle(context, job)
         .await
         .expect("handle");
-    dam_db::jobs::complete(&f.global, job.id)
+    dam_db::jobs::complete(&f.global, job, &context.worker)
         .await
         .expect("complete");
     Some(job.id)

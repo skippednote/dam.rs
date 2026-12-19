@@ -120,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
         "dam-worker starting"
     );
 
-    dam_pipeline::worker::run(&context, shutdown()).await;
+    dam_pipeline::worker::run(Arc::new(context), shutdown()).await;
     tracing::info!("dam-worker stopped");
     Ok(())
 }

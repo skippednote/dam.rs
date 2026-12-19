@@ -1395,7 +1395,7 @@ async fn indexing_twice_leaves_one_document(f: &Fixture, context: &dam_pipeline:
         dam_pipeline::worker::handle(context, this)
             .await
             .expect("index");
-        dam_db::jobs::complete(&f.global, id)
+        dam_db::jobs::complete(&f.global, this, "reindex-worker")
             .await
             .expect("complete");
     }
@@ -1807,7 +1807,7 @@ async fn the_whole_chain_runs_through_the_worker() {
     dam_pipeline::worker::handle(&context, &claimed[0])
         .await
         .expect("finalise");
-    dam_db::jobs::complete(&f.global, finalise_id)
+    dam_db::jobs::complete(&f.global, &claimed[0], &context.worker)
         .await
         .expect("complete");
 
@@ -1824,7 +1824,7 @@ async fn the_whole_chain_runs_through_the_worker() {
     dam_pipeline::worker::handle(&context, &claimed[0])
         .await
         .expect("derive");
-    dam_db::jobs::complete(&f.global, claimed[0].id)
+    dam_db::jobs::complete(&f.global, &claimed[0], &context.worker)
         .await
         .expect("complete");
 
@@ -1851,7 +1851,7 @@ async fn the_whole_chain_runs_through_the_worker() {
         dam_pipeline::worker::handle(&context, job)
             .await
             .unwrap_or_else(|error| panic!("{}: {error}", job.kind));
-        dam_db::jobs::complete(&f.global, job.id)
+        dam_db::jobs::complete(&f.global, job, &context.worker)
             .await
             .expect("complete");
     }

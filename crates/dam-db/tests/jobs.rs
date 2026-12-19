@@ -263,7 +263,7 @@ async fn dedupe_allows_a_new_job_once_the_previous_one_finished() {
     let claimed = jobs::claim(&pool, "w", ClaimOptions::default())
         .await
         .expect("claim");
-    jobs::complete(&pool, claimed[0].id)
+    jobs::complete(&pool, &claimed[0], "w")
         .await
         .expect("complete");
 
@@ -291,7 +291,9 @@ async fn a_failure_backs_off_and_eventually_goes_dead() {
             .await
             .expect("claim");
         assert_eq!(batch.len(), 1, "attempt {attempt} should be claimable");
-        jobs::fail(&pool, batch[0].id, "boom").await.expect("fail");
+        jobs::fail(&pool, &batch[0], "w", "boom")
+            .await
+            .expect("fail");
     }
 
     let (state, last_error): (String, Option<String>) =
@@ -320,7 +322,9 @@ async fn backoff_delays_the_retry() {
     let batch = jobs::claim(&pool, "w", ClaimOptions::default())
         .await
         .expect("claim");
-    jobs::fail(&pool, batch[0].id, "boom").await.expect("fail");
+    jobs::fail(&pool, &batch[0], "w", "boom")
+        .await
+        .expect("fail");
 
     assert!(
         jobs::claim(&pool, "w", ClaimOptions::default())
@@ -552,16 +556,141 @@ async fn a_lease_can_be_extended_by_the_worker_holding_it() {
     let batch = jobs::claim(&pool, "w1", ClaimOptions::default())
         .await
         .expect("claim");
-    let id = batch[0].id;
 
-    jobs::heartbeat(&pool, id, "w1", Duration::from_secs(600))
+    jobs::heartbeat(&pool, &batch[0], "w1", Duration::from_secs(600))
         .await
         .expect("heartbeat");
 
     // A different worker must not be able to extend someone else's lease.
-    let stolen = jobs::heartbeat(&pool, id, "w2", Duration::from_secs(600)).await;
+    let stolen = jobs::heartbeat(&pool, &batch[0], "w2", Duration::from_secs(600)).await;
     assert!(
         stolen.is_err(),
         "a lease must only be extendable by its holder"
     );
+}
+
+/// Expires every running lease now, as if the holder had stalled past it.
+async fn expire_leases(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE dam_global.jobs SET lease_expires_at = now() - interval '1 second' \
+         WHERE state = 'running'",
+    )
+    .execute(pool)
+    .await
+    .expect("expire leases");
+}
+
+#[tokio::test]
+async fn a_worker_that_lost_its_lease_cannot_finish_the_job() {
+    // The duplicate-run bug's last step. A model call outlives the lease, another worker reclaims the job and
+    // starts it again, and then the first finishes. Its `complete` must not mark the job succeeded under the
+    // second worker, and its `fail` must not send the job back to the queue while the second is mid-run —
+    // either would hand the row to the wrong run.
+    let (_pg, pool, t) = queue_db(&["acme"]).await;
+    let id = jobs::enqueue(&pool, spec(t[0], "enrich"))
+        .await
+        .expect("enqueue");
+    let first = jobs::claim(&pool, "w1", ClaimOptions::default())
+        .await
+        .expect("claim")
+        .remove(0);
+
+    expire_leases(&pool).await;
+    let second = jobs::claim(&pool, "w2", ClaimOptions::default())
+        .await
+        .expect("reclaim")
+        .remove(0);
+    assert_eq!(second.id, id, "the expired job is the one reclaimed");
+
+    for (what, outcome) in [
+        ("complete", jobs::complete(&pool, &first, "w1").await),
+        ("fail", jobs::fail(&pool, &first, "w1", "late").await),
+        (
+            "heartbeat",
+            jobs::heartbeat(&pool, &first, "w1", Duration::from_secs(60)).await,
+        ),
+    ] {
+        assert!(
+            matches!(outcome, Err(dam_db::Error::LeaseLost { .. })),
+            "{what} by the old holder must be refused: {outcome:?}"
+        );
+    }
+
+    let (state, locked_by): (String, Option<String>) =
+        sqlx::query_as("SELECT state, locked_by FROM dam_global.jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+    assert_eq!(
+        state, "running",
+        "the new holder's run is still in progress"
+    );
+    assert_eq!(locked_by.as_deref(), Some("w2"));
+
+    jobs::complete(&pool, &second, "w2")
+        .await
+        .expect("the new holder finishes its own claim");
+}
+
+#[tokio::test]
+async fn the_fence_is_the_claim_not_the_worker() {
+    // One process can lose a lease and reclaim the same job into another of its own slots. Both runs then carry
+    // the same `locked_by`, so a fence on the worker alone would let the stale run renew and finish the new
+    // one's claim. `attempts` is what tells the two claims apart.
+    let (_pg, pool, t) = queue_db(&["acme"]).await;
+    jobs::enqueue(&pool, spec(t[0], "derive"))
+        .await
+        .expect("enqueue");
+    let stale = jobs::claim(&pool, "w1", ClaimOptions::default())
+        .await
+        .expect("claim")
+        .remove(0);
+    expire_leases(&pool).await;
+    let current = jobs::claim(&pool, "w1", ClaimOptions::default())
+        .await
+        .expect("reclaim")
+        .remove(0);
+    assert_eq!(current.attempts, stale.attempts + 1);
+
+    assert!(matches!(
+        jobs::heartbeat(&pool, &stale, "w1", Duration::from_secs(60)).await,
+        Err(dam_db::Error::LeaseLost { .. })
+    ));
+    assert!(matches!(
+        jobs::complete(&pool, &stale, "w1").await,
+        Err(dam_db::Error::LeaseLost { .. })
+    ));
+    jobs::heartbeat(&pool, &current, "w1", Duration::from_secs(60))
+        .await
+        .expect("the current claim renews");
+}
+
+#[tokio::test]
+async fn a_permanent_failure_dead_letters_in_one_step() {
+    // Collapsing the remaining attempts used to be a separate `UPDATE` before `fail`. With `fail` fenced on
+    // `attempts`, that order would fence the holder off from its own job, so it is one statement now.
+    let (_pg, pool, t) = queue_db(&["acme"]).await;
+    let id = jobs::enqueue(&pool, spec(t[0], "finalise_upload"))
+        .await
+        .expect("enqueue");
+    let job = jobs::claim(&pool, "w", ClaimOptions::default())
+        .await
+        .expect("claim")
+        .remove(0);
+    jobs::fail_permanently(&pool, &job, "w", "not an image")
+        .await
+        .expect("fail");
+
+    let (state, attempts, max_attempts, last_error): (String, i32, i32, Option<String>) =
+        sqlx::query_as(
+            "SELECT state, attempts, max_attempts, last_error FROM dam_global.jobs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("row");
+    assert_eq!(state, "dead");
+    assert_eq!(attempts, max_attempts, "no attempts left to spend");
+    assert_eq!(last_error.as_deref(), Some("not an image"));
 }

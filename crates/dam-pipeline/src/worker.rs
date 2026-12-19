@@ -10,6 +10,27 @@
 //! rather than losing them. The consequence is at-least-once delivery, and every stage below is written to be
 //! safe to run twice — which is a property of the *stages*, not something this loop can provide.
 //!
+//! ## A running job keeps its lease, and a lost lease stops the job
+//!
+//! Every job runs with a keeper beside it that renews the lease every third of [`LEASE`] for as long as the job
+//! runs. Before that only the bulk executor renewed, and everything else held the lease it was claimed with: a
+//! model call can take `dam-ai`'s full five-minute timeout and a video render hours, so the lease lapsed, another
+//! worker reclaimed the job and ran it again — a second render, a second *paid* model call — while the first
+//! was still going. A worker that dies stops renewing with it, so its jobs still come back after one lease.
+//!
+//! When a renewal finds the claim gone, the job is cancelled rather than finished: somebody else owns it now,
+//! and finishing would be the duplicate the lease exists to prevent. `complete` and `fail` are fenced on the
+//! claim too, so a job that finishes in the gap cannot overwrite the new holder's row either.
+//!
+//! ## Claimed jobs run side by side, each in its own task
+//!
+//! A worker claims up to [`Options::concurrency`] jobs and runs them concurrently, claiming again as slots free.
+//! Serially, one long render held the other three claimed jobs in memory, unstarted, while their leases ran
+//! down. Each job is its own task, so a handler that panics fails that job instead of unwinding through the loop
+//! and taking every other job in the process with it. That holds in builds that unwind; under
+//! `panic = "abort"` a panic still ends the process, the lease is what recovers the work, and `reclaim_expired`
+//! dead-letters a job that keeps killing its worker.
+//!
 //! ## A permanent failure does not get five attempts
 //!
 //! A malformed file will never parse, however patiently the queue retries. [`crate::Error::is_transient`]
@@ -27,8 +48,10 @@ use crate::{Error, Result};
 use dam_core::TenantSlug;
 use dam_db::jobs::{self, ClaimOptions, Job};
 use dam_store::{BlobStore, ResumableStore};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 /// The job kinds this worker handles.
@@ -71,10 +94,37 @@ pub const IDLE_SLEEP: Duration = Duration::from_millis(500);
 
 /// How long a claim holds before another worker may take the job.
 ///
-/// A derive of a large TIFF can take tens of seconds, so the lease is generous; a longer job renews with
-/// `jobs::heartbeat` rather than taking a longer lease up front, because a long lease is also how long a
-/// crashed worker's job stays stuck.
+/// Every running job renews it every third of this (see the module docs), so it bounds how long a crashed
+/// worker's jobs stay stuck rather than how long a job may run. Renewing at a third tolerates two missed
+/// renewals — a database failover, a stalled runtime thread — before the job is lost.
 pub const LEASE: Duration = Duration::from_secs(120);
+
+/// How many claimed jobs one worker runs at once.
+///
+/// Four is what the worker has always claimed per batch; the difference is that the four now run side by side
+/// instead of one after another under leases that all started at the claim.
+pub const CONCURRENCY: usize = 4;
+
+/// How the loop runs: the lease it claims with and how many jobs it keeps in flight.
+///
+/// Separate from [`Context`] because these are properties of the loop rather than of what a handler needs, and
+/// a test needs a lease measured in seconds to show what happens when one runs out.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// How long each claim holds; renewed every third of it while the job runs.
+    pub lease: Duration,
+    /// Jobs in flight at once. Never below one.
+    pub concurrency: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            lease: LEASE,
+            concurrency: CONCURRENCY,
+        }
+    }
+}
 
 /// How often to look for tenants with no metering chain.
 ///
@@ -134,12 +184,37 @@ impl std::fmt::Debug for Context {
 
 /// Runs until `shutdown` resolves.
 ///
-/// Drains the batch it is holding before returning: a worker that dropped claimed jobs on SIGTERM would leave
+/// Drains the jobs it is holding before returning: a worker that dropped claimed jobs on SIGTERM would leave
 /// them locked until the lease lapsed, which turns every deploy into a two-minute stall for whatever was in
-/// flight.
-pub async fn run(context: &Context, shutdown: impl std::future::Future<Output = ()>) {
+/// flight. Leases keep renewing while it drains.
+pub async fn run(context: Arc<Context>, shutdown: impl Future<Output = ()>) {
+    run_with(context, Options::default(), handle_owned, shutdown).await;
+}
+
+/// [`handle`] with owned arguments, so it can be spawned.
+async fn handle_owned(context: Arc<Context>, job: Job) -> Result<()> {
+    handle(&context, &job).await
+}
+
+/// [`run`] with the loop's options and the dispatcher supplied.
+///
+/// The dispatcher is a parameter so the loop's own guarantees — leases renewed, jobs overlapping, a panic
+/// contained — can be tested with handlers that sleep past a lease or panic on purpose, which no real stage
+/// does on demand. Production passes [`handle`], through [`run`].
+pub async fn run_with<H, F>(
+    context: Arc<Context>,
+    options: Options,
+    handler: H,
+    shutdown: impl Future<Output = ()>,
+) where
+    H: Fn(Arc<Context>, Job) -> F + Clone + Send + Sync + 'static,
+    F: Future<Output = Result<()>> + Send + 'static,
+{
     let shutdown = std::pin::pin!(shutdown);
     let mut shutdown = shutdown;
+    let concurrency = options.concurrency.max(1);
+    let mut running: JoinSet<()> = JoinSet::new();
+    let mut stopping = false;
 
     // Metering chains (M6c), at boot and then on a cadence — see the sweep inside the loop for why once was
     // not enough.
@@ -167,68 +242,175 @@ pub async fn run(context: &Context, shutdown: impl std::future::Future<Output = 
         // migration script that creates a tenant tomorrow gets metering without knowing it has to ask. It also
         // repairs a chain that broke — a requeue that failed once used to end the series permanently, which is
         // exactly the "gap indistinguishable from a worker being down" the metering module warns about.
-        if metering_swept.elapsed() >= METERING_SWEEP {
+        if !stopping && metering_swept.elapsed() >= METERING_SWEEP {
             start_missing_metering_chains(&context.global).await;
             start_missing_scrub_chains(&context.global).await;
-            sweep_abandoned_uploads(context).await;
+            sweep_abandoned_uploads(&context).await;
             metering_swept = std::time::Instant::now();
         }
 
-        // Before claiming, so a crashed worker's jobs re-enter the queue rather than waiting for whichever
-        // worker happens to call this next.
-        match jobs::reclaim_expired(&context.global).await {
-            Ok(n) if n > 0 => tracing::info!(reclaimed = n, "expired leases returned to the queue"),
-            Ok(_) => {}
-            Err(error) => tracing::warn!(%error, "reclaiming expired leases"),
-        }
-
-        let claimed = match jobs::claim(
-            &context.global,
-            &context.worker,
-            ClaimOptions {
-                limit: 4,
-                per_tenant: None,
-                lease: LEASE,
-            },
-        )
-        .await
-        {
-            Ok(jobs) => jobs,
-            Err(error) => {
-                tracing::error!(%error, "claiming jobs");
-                Vec::new()
-            }
-        };
-
-        if claimed.is_empty() {
-            // `select!` rather than a bare sleep, so shutdown is not delayed by up to `IDLE_SLEEP`.
-            tokio::select! {
-                () = tokio::time::sleep(IDLE_SLEEP) => continue,
-                () = &mut shutdown => return,
-            }
-        }
-
-        for job in claimed {
-            let id = job.id;
-            let kind = job.kind.clone();
-            match handle(context, &job).await {
-                Ok(()) => {
-                    if let Err(error) = jobs::complete(&context.global, id).await {
-                        // The work is done and the row says otherwise, so the job will be retried. Every stage
-                        // is idempotent precisely so this is survivable rather than a duplicate.
-                        tracing::error!(%error, %id, kind, "completing a finished job");
-                    }
+        // Claim only into free slots. Claiming a full batch while slots are busy is what let leases run down
+        // on jobs nobody had started.
+        let free = concurrency.saturating_sub(running.len());
+        let mut queue_drained = false;
+        if !stopping && free > 0 {
+            // Before claiming, so a crashed worker's jobs re-enter the queue rather than waiting for whichever
+            // worker happens to call this next.
+            match jobs::reclaim_expired(&context.global).await {
+                Ok(n) if n > 0 => {
+                    tracing::info!(reclaimed = n, "expired leases returned to the queue")
                 }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "reclaiming expired leases"),
+            }
+
+            let claimed = match jobs::claim(
+                &context.global,
+                &context.worker,
+                ClaimOptions {
+                    limit: i64::try_from(free).unwrap_or(i64::MAX),
+                    per_tenant: None,
+                    lease: options.lease,
+                },
+            )
+            .await
+            {
+                Ok(jobs) => jobs,
                 Err(error) => {
-                    let transient = error.is_transient();
-                    tracing::error!(%id, kind, transient, %error, "job failed");
-                    if let Err(inner) = fail(context, &job, &error).await {
-                        tracing::error!(error = %inner, %id, "recording a job failure");
-                    }
+                    tracing::error!(%error, "claiming jobs");
+                    Vec::new()
                 }
+            };
+
+            queue_drained = claimed.len() < free;
+            for job in claimed {
+                running.spawn(supervise(
+                    Arc::clone(&context),
+                    options.lease,
+                    handler.clone(),
+                    job,
+                ));
+            }
+        }
+
+        if stopping && running.is_empty() {
+            return;
+        }
+
+        // Wait for a slot to free, for the queue to be worth asking again, or for shutdown. `select!` rather
+        // than a bare sleep, so shutdown is not delayed by up to `IDLE_SLEEP`.
+        tokio::select! {
+            Some(finished) = running.join_next(), if !running.is_empty() => {
+                // The supervisor records every outcome of the job itself, panics included; an error here is
+                // the supervisor's own, which has nothing left to record.
+                if let Err(error) = finished {
+                    tracing::error!(%error, "job supervisor ended abnormally");
+                }
+            }
+            () = tokio::time::sleep(IDLE_SLEEP), if queue_drained && !stopping => {}
+            () = &mut shutdown, if !stopping => {
+                tracing::info!(in_flight = running.len(), "shutting down; draining running jobs");
+                stopping = true;
             }
         }
     }
+}
+
+/// Runs one job to an outcome, renewing its lease while it runs.
+///
+/// The handler is its own task so that a panic in it is a [`tokio::task::JoinError`] here rather than an
+/// unwind through the loop, and so that a lost lease can cancel it. It is aborted when this future is dropped,
+/// so a cancelled supervisor cannot leave a handler running with nobody renewing its lease.
+async fn supervise<H, F>(context: Arc<Context>, lease: Duration, handler: H, job: Job)
+where
+    H: Fn(Arc<Context>, Job) -> F,
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    let id = job.id;
+    let kind = job.kind.clone();
+
+    let mut work = AbortOnDrop(tokio::spawn(handler(Arc::clone(&context), job.clone())));
+
+    // Floored so a nonsensical zero lease cannot become a zero period, which `interval` refuses by panicking.
+    let renew_every = (lease / 3).max(Duration::from_millis(100));
+    let mut renew =
+        tokio::time::interval_at(tokio::time::Instant::now() + renew_every, renew_every);
+    // A late tick is renewed once, not once per missed period: the lease runs from the renewal, not the tick.
+    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let outcome = loop {
+        tokio::select! {
+            joined = &mut work.0 => break joined,
+            _ = renew.tick() => {
+                match jobs::heartbeat(&context.global, &job, &context.worker, lease).await {
+                    Ok(()) => {}
+                    Err(dam_db::Error::LeaseLost { .. }) => {
+                        // Reclaimed: another worker has it, or will. Stopping is the whole point — finishing
+                        // would be the duplicate run the lease exists to prevent — and the row is no longer
+                        // ours to write, so nothing is recorded. Dropping `work` aborts the handler.
+                        tracing::warn!(%id, kind, "lease lost mid-job; abandoning it to the new holder");
+                        return;
+                    }
+                    // A failed renewal is not a lost lease. Keep running and try again next tick; the lease
+                    // survives two misses, and if the database stays away the claim lapses as it would for a
+                    // crashed worker.
+                    Err(error) => tracing::warn!(%error, %id, kind, "renewing a lease"),
+                }
+            }
+        }
+    };
+
+    let recorded = match outcome {
+        Ok(Ok(())) => jobs::complete(&context.global, &job, &context.worker).await,
+        Ok(Err(error)) => {
+            let transient = error.is_transient();
+            tracing::error!(%id, kind, transient, %error, "job failed");
+            fail(&context, &job, &error).await
+        }
+        Err(joined) => {
+            // A panic is a bug, but not necessarily a deterministic one, so it gets the ordinary retry budget
+            // rather than an immediate dead letter — the budget a panic had when it took the worker down and
+            // came back through lease expiry, without taking the worker's other jobs with it.
+            let error = Error::Transient(format!("job handler {}", describe(joined)));
+            tracing::error!(%id, kind, %error, "job panicked");
+            fail(&context, &job, &error).await
+        }
+    };
+
+    match recorded {
+        Ok(()) => {}
+        Err(dam_db::Error::LeaseLost { .. }) => {
+            // Finished, but after the claim lapsed and another worker took it. Its outcome is the one that
+            // counts; ours is dropped rather than written over it.
+            tracing::warn!(%id, kind, "finished after its lease was reclaimed; outcome discarded");
+        }
+        // The work is done and the row says otherwise, so the job will be retried. Every stage is idempotent
+        // precisely so this is survivable rather than a duplicate.
+        Err(error) => tracing::error!(%error, %id, kind, "recording a job's outcome"),
+    }
+}
+
+/// Aborts the task when dropped. A dropped `JoinHandle` detaches its task instead.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What a failed join says, with the panic's message when it carried one.
+fn describe(joined: tokio::task::JoinError) -> String {
+    if !joined.is_panic() {
+        return format!("was cancelled: {joined}");
+    }
+    let payload = joined.into_panic();
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a non-string payload".to_owned());
+    format!("panicked: {message}")
 }
 
 /// Records a failure, forcing a permanent one to its final attempt.
@@ -253,13 +435,11 @@ async fn fail(
     job: &Job,
     error: &Error,
 ) -> std::result::Result<(), dam_db::Error> {
-    if !error.is_transient() {
-        sqlx::query("UPDATE dam_global.jobs SET attempts = max_attempts WHERE id = $1")
-            .bind(job.id)
-            .execute(&context.global)
-            .await?;
+    if error.is_transient() {
+        jobs::fail(&context.global, job, &context.worker, &error.to_string()).await
+    } else {
+        jobs::fail_permanently(&context.global, job, &context.worker, &error.to_string()).await
     }
-    jobs::fail(&context.global, job.id, &error.to_string()).await
 }
 
 /// Dispatches one job.
@@ -655,7 +835,7 @@ pub async fn handle(context: &Context, job: &Job) -> Result<()> {
 
         kind::BULK => {
             let operation_id = uuid_field(job, "operation_id")?;
-            let job_id = job.id;
+            let claim = job.clone();
             let worker = context.worker.clone();
             let global = context.global.clone();
 
@@ -669,7 +849,7 @@ pub async fn handle(context: &Context, job: &Job) -> Result<()> {
                 // over. `LeaseLost` is its own error variant for exactly that; surfacing it as transient lets
                 // the new holder's run be the one that finishes.
                 async move || {
-                    jobs::heartbeat(&global, job_id, &worker, LEASE)
+                    jobs::heartbeat(&global, &claim, &worker, LEASE)
                         .await
                         .map_err(|error| match error {
                             dam_db::Error::LeaseLost { .. } => Error::Transient(format!(
