@@ -17,20 +17,33 @@
 //! tenant bulk-importing 100k assets stalls every other tenant's thumbnails behind
 //! their backlog — the queue would be technically correct and operationally useless.
 //!
-//! Ranking is `row_number() OVER (PARTITION BY tenant_id ORDER BY priority, run_after,
-//! id)`, and the batch is taken in **rank order**: every tenant's next job before any
-//! tenant's job after that. One tenant alone still fills the batch, so fairness costs
-//! no throughput. A hard per-tenant cap would — and did, until the fairness test
-//! showed a worker getting 5 of a requested 10 while 200 jobs waited.
+//! Every tenant with ready work offers its next jobs, ranked within the tenant by `(priority, run_after,
+//! id)`, and the batch is taken in **turn order**: every tenant's next job before any tenant's job after
+//! that. One tenant alone still fills the batch, so fairness costs no throughput. A hard per-tenant cap
+//! would — and did, until the fairness test showed a worker getting 5 of a requested 10 while 200 jobs
+//! waited.
 //!
-//! Using a window function means
-//! **`FOR UPDATE SKIP LOCKED` is unavailable**: Postgres rejects `FOR UPDATE` in any
-//! query containing window functions. Correctness comes from the `UPDATE`'s own
-//! `WHERE state = 'queued'` instead. Under `READ COMMITTED`, an `UPDATE` re-evaluates
-//! its predicate after acquiring the row lock, so when two workers target the same
-//! row the second sees `state = 'running'`, the row fails the predicate, and it is
-//! excluded from `RETURNING`. No double-claim; the loser simply gets a smaller batch
-//! and asks again. `concurrent_workers_never_claim_the_same_job` pins this.
+//! A tenant's turn also counts the jobs it already has **running**. Rank order alone was fair inside one
+//! batch and blind across batches: the worker claims into whichever slots are free, usually one at a time,
+//! and at `limit = 1` every claim's first turn went to the oldest head in the fleet — the flooding tenant's,
+//! every time, for as long as its backlog lasted. Counting in-flight jobs makes the next free slot go to the
+//! tenant using the fewest, which is the fair share of the workers rather than of one batch. It needs no
+//! state of its own: running jobs are few by construction (workers × slots) and `jobs_lease_idx` finds them.
+//!
+//! ## Cost, and `SKIP LOCKED`
+//!
+//! A claim reads in proportion to the tenants with ready work and the batch it was asked for, never to the
+//! backlog: one probe per tenant into `jobs_ready_idx` for its head, a few more rows per tenant when few
+//! tenants are busy, one probe into `jobs_background_idx` for the reserve. Ranking the whole eligible set
+//! with a window function, as this used to, read every queued row on every claim: 434 ms at 500k queued.
+//!
+//! The rows are then locked in turn order with `FOR UPDATE SKIP LOCKED`, so two workers claiming at once
+//! each take the next jobs the other has not locked rather than queueing behind each other's row locks.
+//! The window function that used to rule `SKIP LOCKED` out now runs over the candidates in a CTE, and the
+//! lock is taken on `jobs` in a separate query level, which Postgres allows. The `UPDATE` keeps its own
+//! `state = 'queued'` predicate as well, so a row a concurrent claim took and committed between this
+//! statement's snapshot and its lock is excluded rather than claimed twice.
+//! `concurrent_workers_never_claim_the_same_job` and `a_claim_in_flight_does_not_block_another` pin both.
 
 use crate::Error;
 use chrono::{DateTime, Utc};
@@ -125,10 +138,25 @@ impl JobSpec {
 
 /// The priority at and above which work is background: nothing is waiting on it.
 ///
-/// The boundary [`JobSpec::priority`] documents, named here because [`claim`] reserves a
-/// slice of every batch for this band and a magic 50 in the SQL would not survive anyone
-/// moving the boundary.
-const BACKGROUND_BAND: i16 = 50;
+/// The boundary [`JobSpec::priority`] documents, named here because [`claim`] reserves a slice of every batch
+/// for this band. A macro rather than a `const` because it has to be a literal in the SQL: `jobs_background_idx`
+/// is partial on `priority >= 50`, and the planner only uses a partial index when the query states a predicate
+/// that implies the index's. A bound parameter implies nothing, and a generic plan would fall back to reading
+/// the backlog. Moving the boundary means a migration that rebuilds that index;
+/// `the_claim_reads_the_indexes_not_the_backlog` fails until it does.
+macro_rules! background_band {
+    () => {
+        "50"
+    };
+}
+
+/// How many candidates a claim considers per job it asks for.
+///
+/// `SKIP LOCKED` passes over jobs another claim has locked, so a claim that considered exactly `limit` jobs would
+/// come back empty whenever a concurrent claim had locked the same ones — which, with one tenant's backlog
+/// and several workers, is every overlapping claim. Four times the limit lets three claims overlap before the
+/// fourth comes back short; a short batch is not an error, the worker just asks again after its idle sleep.
+const CLAIM_HEADROOM: i64 = 4;
 
 /// Tuning for one claim call.
 #[derive(Debug, Clone, Copy)]
@@ -137,16 +165,14 @@ pub struct ClaimOptions {
     pub limit: i64,
     /// Hard cap per tenant within one batch. Normally `None`.
     ///
-    /// Fairness does **not** come from this — it comes from the round-robin rank
-    /// ordering in [`claim`]. An earlier draft made this a mandatory cap of 4, and the
-    /// fairness test caught the consequence: with `limit = 10`, two tenants, and 200
-    /// jobs queued, a worker got **5 jobs** because the cap bound before the limit
-    /// did. That starves the worker, not the greedy tenant, and leaves the backlog
-    /// growing while capacity idles.
+    /// Fairness does **not** come from this — it comes from the turn ordering in [`claim`]. An earlier draft
+    /// made this a mandatory cap of 4, and the fairness test caught the consequence: with `limit = 10`, two
+    /// tenants, and 200 jobs queued, a worker got **5 jobs** because the cap bound before the limit did. That
+    /// starves the worker, not the greedy tenant, and leaves the backlog growing while capacity idles.
     ///
-    /// Rank ordering has neither problem: one tenant alone fills the batch, and a
-    /// quiet tenant's single job still lands in rank 1. Keep this as a safety valve
-    /// for a pathological tenant, not as the mechanism.
+    /// Turn ordering has neither problem: one tenant alone fills the batch, and a quiet tenant's single job
+    /// still gets the first turn. Keep this as a safety valve for a pathological tenant, not as the mechanism.
+    /// It counts a job the background reserve took for the tenant, so the cap holds for the whole batch.
     pub per_tenant: Option<i64>,
     /// How long the claim holds. Long enough that a normal job finishes inside it,
     /// short enough that a crashed worker's jobs come back promptly. Long jobs renew
@@ -213,6 +239,110 @@ pub async fn enqueue(pool: &PgPool, spec: JobSpec) -> Result<Uuid, Error> {
     })
 }
 
+/// The claim, as one statement. `$1` worker, `$2` lease seconds, `$3` per-tenant cap, `$4` limit, `$5` the
+/// background reserve, `$6` [`CLAIM_HEADROOM`].
+///
+/// Public so a test can `EXPLAIN` exactly what [`claim`] runs; nothing else should execute it.
+///
+/// Read top to bottom:
+///
+/// - `starved` is the background reserve (see [`claim`]): the oldest background jobs in the fleet, straight off
+///   `jobs_background_idx` in age order, locked as they are read.
+/// - `inflight` counts each tenant's running jobs, off `jobs_lease_idx`. Running jobs are bounded by the fleet's
+///   slots, not by the backlog.
+/// - `heads` is each tenant's next job: one probe per tenant into `jobs_ready_idx`, whose order is the ranking
+///   order, so the probe stops at the first row. A `LATERAL ... LIMIT 1` rather than `EXISTS`, which the
+///   planner is free to turn into a hash join over every ready row.
+/// - `depth` is how many jobs each busy tenant offers: enough that the candidates number `limit × headroom`
+///   between them, at least one each, and never more than the cap. With hundreds of busy tenants that is one
+///   each and `heads` already has them, so `candidates` skips the second probe entirely.
+/// - `ranked` gives each candidate its turn: its rank within the tenant, plus whatever the reserve already took
+///   for that tenant (`taken`). `queue` orders them by turn plus the tenant's running jobs, then priority and age.
+///   `taken` is a join, not a subquery per candidate: a generic plan guesses the reserve at a tenth of the table,
+///   a per-row subquery over that guess costed the statement in the millions, and past `jit_above_cost` Postgres
+///   JIT-compiles the plan on every execution — 160 ms a claim, measured, to save nothing.
+/// - `urgent` locks in that order, skipping what another claim holds, and stops at the batch. Through an
+///   ordered array rather than a join, because a join to `jobs` is one the planner may hash — reading the table
+///   — when it misjudges how few candidates there are, and in a generic plan it always does.
+#[doc(hidden)]
+pub const CLAIM_SQL: &str = concat!(
+    "WITH starved AS MATERIALIZED ( \
+         SELECT id, tenant_id FROM dam_global.jobs \
+         WHERE state = 'queued' AND priority >= ",
+    background_band!(),
+    " AND run_after <= now() \
+         ORDER BY run_after, id \
+         LIMIT $5 \
+         FOR UPDATE SKIP LOCKED \
+     ), \
+     inflight AS MATERIALIZED ( \
+         SELECT tenant_id, count(*) AS n FROM dam_global.jobs \
+         WHERE state = 'running' GROUP BY tenant_id \
+     ), \
+     heads AS MATERIALIZED ( \
+         SELECT h.* FROM dam_global.tenants t \
+         CROSS JOIN LATERAL ( \
+             SELECT j.id, j.tenant_id, j.priority, j.run_after FROM dam_global.jobs j \
+             WHERE j.tenant_id = t.id AND j.state = 'queued' AND j.run_after <= now() \
+             ORDER BY j.priority, j.run_after, j.id \
+             LIMIT 1 \
+         ) h \
+     ), \
+     depth AS MATERIALIZED ( \
+         SELECT least( \
+                    coalesce($3::bigint, $4::bigint * $6::bigint), \
+                    ceil(($4::bigint * $6::bigint)::numeric / greatest(count(*), 1))::bigint \
+                ) AS n \
+         FROM heads \
+     ), \
+     candidates AS ( \
+         SELECT id, tenant_id, priority, run_after FROM heads \
+         WHERE (SELECT n FROM depth) <= 1 \
+         UNION ALL \
+         SELECT c.* FROM heads \
+         CROSS JOIN LATERAL ( \
+             SELECT j.id, j.tenant_id, j.priority, j.run_after FROM dam_global.jobs j \
+             WHERE j.tenant_id = heads.tenant_id AND j.state = 'queued' AND j.run_after <= now() \
+             ORDER BY j.priority, j.run_after, j.id \
+             LIMIT (SELECT n FROM depth) \
+         ) c \
+         WHERE (SELECT n FROM depth) > 1 \
+     ), \
+     taken AS ( \
+         SELECT tenant_id, count(*) AS n FROM starved GROUP BY tenant_id \
+     ), \
+     ranked AS ( \
+         SELECT c.id, c.priority, c.run_after, coalesce(i.n, 0) AS running, \
+                row_number() OVER (PARTITION BY c.tenant_id ORDER BY c.priority, c.run_after, c.id) \
+                    + coalesce(r.n, 0) AS turn \
+         FROM candidates c \
+         LEFT JOIN inflight i ON i.tenant_id = c.tenant_id \
+         LEFT JOIN taken r ON r.tenant_id = c.tenant_id \
+         WHERE c.id NOT IN (SELECT id FROM starved) \
+     ), \
+     queue AS ( \
+         SELECT array_agg(id ORDER BY running + turn, priority, run_after, id) AS ids FROM ranked \
+         WHERE $3::bigint IS NULL OR turn <= $3::bigint \
+     ), \
+     urgent AS ( \
+         SELECT j.id FROM unnest((SELECT ids FROM queue)) WITH ORDINALITY AS q (id, ord) \
+         JOIN dam_global.jobs j ON j.id = q.id \
+         WHERE j.state = 'queued' \
+         ORDER BY q.ord \
+         LIMIT greatest($4::bigint - (SELECT count(*) FROM starved), 0) \
+         FOR UPDATE OF j SKIP LOCKED \
+     ) \
+     UPDATE dam_global.jobs j \
+     SET state = 'running', \
+         locked_by = $1, \
+         lease_expires_at = now() + make_interval(secs => $2), \
+         attempts = j.attempts + 1, \
+         updated_at = now() \
+     WHERE j.id = ANY (ARRAY(SELECT id FROM starved UNION ALL SELECT id FROM urgent)) \
+       AND j.state = 'queued' \
+     RETURNING j.id, j.tenant_id, j.kind, j.payload, j.attempts, j.max_attempts"
+);
+
 /// Reclaims expired leases, then claims a fair batch.
 pub async fn claim(pool: &PgPool, worker: &str, opts: ClaimOptions) -> Result<Vec<Job>, Error> {
     reclaim_expired(pool).await?;
@@ -242,60 +372,22 @@ pub async fn claim(pool: &PgPool, worker: &str, opts: ClaimOptions) -> Result<Ve
     // whenever the background bands are.
     //
     // Never the last slot: at `limit = 1` there is no reserve at all, so a single-job claim is
-    // decided by priority alone and stays predictable.
+    // decided by turn alone and stays predictable.
     let reserve = if opts.limit >= 2 {
         (opts.limit / 4).clamp(1, opts.limit - 1)
     } else {
         0
     };
 
-    // See the module docs for why there is no SKIP LOCKED here: window functions and
-    // FOR UPDATE are mutually exclusive in Postgres, and the UPDATE's own
-    // `state = 'queued'` predicate provides the same guarantee under READ COMMITTED.
-    let rows: Vec<(Uuid, Uuid, String, Json, i32, i32)> = sqlx::query_as(
-        "WITH eligible AS ( \
-             SELECT id, priority, run_after, \
-                    row_number() OVER ( \
-                        PARTITION BY tenant_id ORDER BY priority, run_after, id \
-                    ) AS rn \
-             FROM dam_global.jobs \
-             WHERE state = 'queued' AND run_after <= now() \
-         ), \
-         fair AS ( \
-             SELECT id, priority, run_after, rn FROM eligible \
-             WHERE $3::bigint IS NULL OR rn <= $3 \
-         ), \
-         starved AS ( \
-             SELECT id FROM fair \
-             WHERE priority >= $6::smallint \
-             ORDER BY run_after, id \
-             LIMIT $5 \
-         ), \
-         urgent AS ( \
-             SELECT f.id FROM fair f \
-             WHERE NOT EXISTS (SELECT 1 FROM starved s WHERE s.id = f.id) \
-             ORDER BY f.rn, f.priority, f.run_after, f.id \
-             LIMIT GREATEST($4 - (SELECT count(*) FROM starved), 0) \
-         ), \
-         picked AS (SELECT id FROM starved UNION ALL SELECT id FROM urgent) \
-         UPDATE dam_global.jobs j \
-         SET state = 'running', \
-             locked_by = $1, \
-             lease_expires_at = now() + make_interval(secs => $2), \
-             attempts = j.attempts + 1, \
-             updated_at = now() \
-         FROM picked \
-         WHERE j.id = picked.id AND j.state = 'queued' \
-         RETURNING j.id, j.tenant_id, j.kind, j.payload, j.attempts, j.max_attempts",
-    )
-    .bind(worker)
-    .bind(lease_secs)
-    .bind(opts.per_tenant)
-    .bind(opts.limit)
-    .bind(reserve)
-    .bind(BACKGROUND_BAND)
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<(Uuid, Uuid, String, Json, i32, i32)> = sqlx::query_as(CLAIM_SQL)
+        .bind(worker)
+        .bind(lease_secs)
+        .bind(opts.per_tenant)
+        .bind(opts.limit)
+        .bind(reserve)
+        .bind(CLAIM_HEADROOM)
+        .fetch_all(pool)
+        .await?;
 
     Ok(rows
         .into_iter()
